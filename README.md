@@ -6,6 +6,16 @@
 
 **这是浏览器端的 ChatGPT 网页优化**：只改善页面交互响应，不加速模型生成，也不修改对话内容；不是 API、桌面客户端或模型服务。
 
+## 状态：官方已优化，脚本不再是必需品（2026-11-30）
+
+ChatGPT 网页版在 2026 年 11 月改为虚拟化渲染：只挂载视口附近的回合，离屏内容直接卸载，外层用固定高度占位。长对话的输入与滚动开销不再随对话长度增长——官方已经把本脚本当年要解决的问题，从渲染层解决了。
+
+同一台机器、同一个长会话实测（不加载本脚本）：参与渲染的元素从 1.6 万级降到约 2 千，输入时的样式重算从 500–600 ms 降到 100–180 ms。
+
+- 新版界面下可以直接停用或卸载本脚本，页面依然流畅。
+- 脚本仍保留给旧版页面、当前挂载的超大单条回答，以及官网优化尚未覆盖的场景；0.6.9 只做这些剩余部分，不再和官网抢活。
+- 已安装用户不会收到破坏性改动；当前版本 0.6.9 仍可用。
+
 *由 10 月 17 日发布的 DeepSeek V4.1 Flash-1017（deepseekv4.1flash-1017）完成优化；蓝色大肥鱼不只吃白饭了！*
 
 脚本默认启用，不再要求会话达到某个节点数；出现完整回答后，会等它稳定再应用。旧回答收起只在确实很重的多回答会话里做，避免短对话被改得面目全非。
@@ -102,6 +112,14 @@ A default-on, no-panel Tampermonkey userscript for **long conversations on the C
 This is a **browser-side optimization for the ChatGPT web app**: it improves interaction responsiveness only. It does not speed up model generation, change the conversation, or work with the API or a desktop client.
 
 *Optimized with DeepSeek V4.1 Flash-1017, released on October 17. The big blue fish is no longer just eating plain rice!*
+
+### Status (November 30, 2026): no longer essential
+
+ChatGPT web moved to virtualized rendering in November 2026: only turns near the viewport are mounted; off-screen turns are unmounted and replaced with fixed-height spacers. Interaction cost no longer scales with conversation length, so this userscript is no longer required on the current UI.
+
+Measured on the same long conversation without the script: rendered elements dropped from ~16k to ~2k, and style recalculation during typing from 500–600 ms to 100–180 ms.
+
+It remains available for the old UI, very large single answers, and any cases the native optimization does not cover. Version 0.6.9 still works; you can disable or uninstall it at any time.
 
 The script is on by default and no longer waits for a conversation to reach a certain node count. Once a complete answer appears, it waits for the answer to stabilize before applying. Older answers are parked only in genuinely heavy multi-answer threads, so short chats are left mostly intact.
 
