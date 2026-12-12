@@ -2,7 +2,7 @@
 // @name         ChatGPT 网页长对话交互卡顿优化
 // @name:en      ChatGPT Web Long Chat Interaction Optimizer
 // @namespace    https://github.com/CJ-tpub/chatgpt-long-chat-smooth
-// @version      0.6.11
+// @version      0.6.12
 // @description  优化 ChatGPT 网页长对话/长会话的输入、点击和滚动交互，减少卡顿，让操作更顺滑。
 // @description:en Optimize typing, clicking and scrolling interactions in long ChatGPT web conversations by reducing lag.
 // @homepageURL  https://github.com/CJ-tpub/chatgpt-long-chat-smooth
@@ -25,7 +25,7 @@
     if (topWindow && !Object.prototype.hasOwnProperty.call(window, instanceKey)) {
         // 防止重复加载时叠加多个全局观察器代理和状态集合。
         Object.defineProperty(window, instanceKey, {configurable: false, value: true});
-        const version = '0.6.11';
+        const version = '0.6.12';
         const panelId = 'cgpt-long-chat-lite-panel';
         const noticeId = 'cgpt-long-chat-lite-notice';
         const feedbackHostId = 'cgpt-long-chat-lite-feedback';
@@ -883,6 +883,9 @@
         let liteComposerTimer = 0;
         const liteComposerHostSelector = 'div.ProseMirror[contenteditable="true"][role="textbox"]';
         const liteComposerSendSelector = '[data-testid="send-button"], button[aria-label*="发送"]';
+        // 这些按钮会打开附件/模型/语音等菜单，或向输入框插入内容；先交还原输入框再让点击继续。
+        const liteComposerHandoffSelector = '[aria-label="添加文件等内容"], [aria-label="选择 ChatGPT 模型"],'
+            + ' [aria-label="听写"], [aria-label="语音模式"], [aria-label="语音"], [data-testid="composer-action-file-upload"]';
 
         const liteComposerEnabled = () => {
             if (!location.hostname.endsWith('chatgpt.com')) return false;
@@ -912,7 +915,7 @@
             ta.style.left = rect.left + 'px';
             ta.style.top = rect.top + 'px';
             ta.style.width = rect.width + 'px';
-            ta.style.height = Math.max(rect.height, ta.scrollHeight + 8) + 'px';
+            ta.style.height = Math.min(240, Math.max(rect.height, ta.scrollHeight + 8)) + 'px';
             hint.style.left = rect.left + 'px';
             hint.style.top = (rect.top - 24) + 'px';
         };
@@ -929,13 +932,33 @@
             liteComposer.composer = null;
         };
 
+        // 遇到 @ 提及、富文本粘贴、附件/模型/语音菜单等复杂操作时，把文字交还原输入框。
+        /** @param {string} [extraText] */
+        const handoffLiteComposer = (extraText) => {
+            const {ta} = liteComposer;
+            if (!ta) return;
+            if (extraText) ta.value += extraText;
+            if (!ta.value) {
+                liteComposer.suspendedUntil = performance.now() + 30000;
+                deactivateLiteComposer();
+            } else {
+                syncLiteComposer(false);
+            }
+            const composer = getMainComposer();
+            if (composer) composer.focus();
+        };
+
         // 把代理里的文字交给原输入框；send=true 时再触发发送。
         /** @param {boolean} send */
         const syncLiteComposer = (send) => {
             const {ta, composer} = liteComposer;
             if (!ta || !(composer instanceof HTMLElement) || !composer.isConnected) return;
             const text = ta.value;
-            if (!text) return;
+            if (!text) {
+                liteComposer.suspendedUntil = performance.now() + 30000;
+                deactivateLiteComposer();
+                return;
+            }
             composer.style.visibility = 'visible';
             composer.focus();
             const selection = window.getSelection();
@@ -1006,7 +1029,12 @@
             const hint = document.createElement('div');
             hint.textContent = '轻量输入 · Enter 发送 / Shift+Enter 换行 / Esc 还原';
             hint.style.cssText = 'position:fixed;z-index:2147483000;font:12px/1.4 system-ui,sans-serif;'
-                + 'color:#8a8f98;background:transparent;pointer-events:none;white-space:nowrap;';
+                + 'color:#8a8f98;background:transparent;pointer-events:auto;cursor:pointer;white-space:nowrap;';
+            hint.title = '点击还原原生输入框';
+            hint.addEventListener('click', (event) => {
+                event.preventDefault();
+                handoffLiteComposer('');
+            });
             document.body.append(hint, ta);
             liteComposer.active = true;
             liteComposer.ta = ta;
@@ -1017,6 +1045,17 @@
             positionLiteComposer();
             ta.focus();
             ta.addEventListener('keydown', (event) => {
+                if ((event.ctrlKey || event.metaKey) && ['b', 'i', 'u', 'k'].includes(event.key.toLowerCase())) {
+                    event.preventDefault();
+                    handoffLiteComposer('');
+                    return;
+                }
+                if (event.key === '@' || event.key === '/') {
+                    // 提及/斜杠命令需要原编辑器的补全列表：先交还，再让字符进入原输入框。
+                    event.preventDefault();
+                    handoffLiteComposer(event.key);
+                    return;
+                }
                 if (event.key === 'Enter' && !event.shiftKey) {
                     event.preventDefault();
                     syncLiteComposer(true);
@@ -1028,6 +1067,25 @@
                 }
             });
             ta.addEventListener('input', positionLiteComposer);
+            ta.addEventListener('paste', (event) => {
+                const clipboard = event.clipboardData;
+                if (!clipboard || !clipboard.types || !Array.from(clipboard.types).includes('text/html')) return;
+                event.preventDefault();
+                const copy = new DataTransfer();
+                for (const type of clipboard.types) copy.setData(type, clipboard.getData(type));
+                handoffLiteComposer('');
+                const composer = getMainComposer();
+                if (!composer) return;
+                composer.focus();
+                // 把富文本粘贴原样交给原编辑器，保留加粗/链接/列表等格式。
+                window.setTimeout(() => {
+                    composer.dispatchEvent(new ClipboardEvent('paste', {
+                        bubbles: true,
+                        cancelable: true,
+                        clipboardData: copy
+                    }));
+                }, 60);
+            });
         };
 
         const syncLiteComposerMode = () => {
@@ -1057,6 +1115,15 @@
                 positionLiteComposer();
             }
         };
+
+        // 点击附件/模型/语音等按钮前先交还原输入框，不拦截点击本身。
+        document.addEventListener('click', (event) => {
+            if (!liteComposer.active) return;
+            const target = event.target instanceof Element
+                ? event.target.closest(liteComposerHandoffSelector) : null;
+            if (!target) return;
+            syncLiteComposer(false);
+        }, true);
 
         // 点击真实发送按钮时先同步代理里的文字。
         document.addEventListener('click', (event) => {
