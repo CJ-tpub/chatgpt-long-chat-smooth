@@ -2,7 +2,7 @@
 // @name         ChatGPT 网页长对话交互卡顿优化
 // @name:en      ChatGPT Web Long Chat Interaction Optimizer
 // @namespace    https://github.com/CJ-tpub/chatgpt-long-chat-smooth
-// @version      0.6.12
+// @version      0.6.13
 // @description  优化 ChatGPT 网页长对话/长会话的输入、点击和滚动交互，减少卡顿，让操作更顺滑。
 // @description:en Optimize typing, clicking and scrolling interactions in long ChatGPT web conversations by reducing lag.
 // @homepageURL  https://github.com/CJ-tpub/chatgpt-long-chat-smooth
@@ -25,7 +25,7 @@
     if (topWindow && !Object.prototype.hasOwnProperty.call(window, instanceKey)) {
         // 防止重复加载时叠加多个全局观察器代理和状态集合。
         Object.defineProperty(window, instanceKey, {configurable: false, value: true});
-        const version = '0.6.12';
+        const version = '0.6.13';
         const panelId = 'cgpt-long-chat-lite-panel';
         const noticeId = 'cgpt-long-chat-lite-notice';
         const feedbackHostId = 'cgpt-long-chat-lite-feedback';
@@ -890,9 +890,9 @@
         const liteComposerEnabled = () => {
             if (!location.hostname.endsWith('chatgpt.com')) return false;
             try {
-                return localStorage.getItem('cgpt-lcl:v1:lite-composer') !== '0';
+                return localStorage.getItem('cgpt-lcl:v1:lite-composer') === '1';
             } catch {
-                return true;
+                return false;
             }
         };
 
@@ -907,17 +907,55 @@
         const hasHeavyMountedAnswer = () => getAssistantTurns()
             .some((turn) => turn.querySelectorAll('*').length >= 3000);
 
+        // 输入框外壳：包含 + / 模型 / 发送 等按钮的那一层。
+        /** @param {HTMLElement} composer @returns {HTMLElement} */
+        const getComposerShell = (composer) => {
+            let node = composer.parentElement;
+            for (let i = 0; i < 8 && node && node !== document.body; i += 1) {
+                const rect = node.getBoundingClientRect();
+                if (rect.width >= 320 && node.querySelector('button')) return node;
+                node = node.parentElement;
+            }
+            return composer.parentElement || composer;
+        };
+
         const positionLiteComposer = () => {
             const {ta, hint, composer} = liteComposer;
             if (!ta || !hint || !composer || !composer.isConnected) return;
+            const shell = getComposerShell(composer);
+            const shellRect = shell.getBoundingClientRect();
             const rect = composer.getBoundingClientRect();
-            if (rect.width < 40 || rect.height < 10) return;
-            ta.style.left = rect.left + 'px';
-            ta.style.top = rect.top + 'px';
-            ta.style.width = rect.width + 'px';
-            ta.style.height = Math.min(240, Math.max(rect.height, ta.scrollHeight + 8)) + 'px';
-            hint.style.left = rect.left + 'px';
-            hint.style.top = (rect.top - 24) + 'px';
+            const send = shell.querySelector(liteComposerSendSelector);
+            const plus = shell.querySelector('[aria-label="添加文件等内容"]');
+            let left = rect.left;
+            let right = rect.right;
+            // 空输入框的可编辑元素会缩成一条：退回外壳，用 + 和发送按钮夹出可用区域。
+            if (right - left < 200) {
+                left = (plus ? plus.getBoundingClientRect().right : shellRect.left) + 8;
+                right = (send ? send.getBoundingClientRect().left : shellRect.right - 56) - 8;
+            }
+            const top = rect.top || shellRect.top + 8;
+            const height = Math.max(36, rect.height || shellRect.height - 16);
+            if (right - left < 200 || height < 30 || top < 0) {
+                deactivateLiteComposer();
+                return;
+            }
+            const shellBg = getComputedStyle(shell).backgroundColor;
+            const bodyBg = getComputedStyle(document.body).backgroundColor;
+            const background = !shellBg || shellBg === 'rgba(0, 0, 0, 0)' || shellBg === 'transparent'
+                ? (bodyBg || '#ffffff') : shellBg;
+            ta.style.left = left + 'px';
+            ta.style.top = top + 'px';
+            ta.style.width = (right - left) + 'px';
+            // 先让高度回到内容高度，避免「设置高度 → scrollHeight 变大 → 再变高」的自增。
+            ta.style.height = 'auto';
+            const targetHeight = ta.value
+                ? Math.min(240, Math.max(height, ta.scrollHeight + 2))
+                : height;
+            ta.style.height = targetHeight + 'px';
+            ta.style.background = background;
+            hint.style.left = left + 'px';
+            hint.style.top = (top - 18) + 'px';
         };
 
         const deactivateLiteComposer = () => {
@@ -1025,9 +1063,9 @@
             ta.style.cssText = 'position:fixed;z-index:2147483000;box-sizing:border-box;resize:none;outline:none;'
                 + 'padding:' + computed.padding + ';font:' + computed.font + ';line-height:' + computed.lineHeight
                 + ';color:' + computed.color + ';background:' + computed.backgroundColor
-                + ';border:1px solid rgba(127,127,127,.45);border-radius:12px;';
+                + ';border:1px solid rgba(127,127,127,.45);border-radius:12px;scrollbar-width:none;';
             const hint = document.createElement('div');
-            hint.textContent = '轻量输入 · Enter 发送 / Shift+Enter 换行 / Esc 还原';
+            hint.textContent = '轻量输入 · Esc 还原';
             hint.style.cssText = 'position:fixed;z-index:2147483000;font:12px/1.4 system-ui,sans-serif;'
                 + 'color:#8a8f98;background:transparent;pointer-events:auto;cursor:pointer;white-space:nowrap;';
             hint.title = '点击还原原生输入框';
@@ -1041,8 +1079,8 @@
             liteComposer.hint = hint;
             liteComposer.composer = composer;
             liteComposer.prevVisibility = composer.style.visibility;
-            composer.style.visibility = 'hidden';
             positionLiteComposer();
+            composer.style.visibility = 'hidden';
             ta.focus();
             ta.addEventListener('keydown', (event) => {
                 if ((event.ctrlKey || event.metaKey) && ['b', 'i', 'u', 'k'].includes(event.key.toLowerCase())) {
