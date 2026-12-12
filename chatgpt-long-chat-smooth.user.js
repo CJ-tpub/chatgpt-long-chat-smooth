@@ -2,7 +2,7 @@
 // @name         ChatGPT 网页长对话交互卡顿优化
 // @name:en      ChatGPT Web Long Chat Interaction Optimizer
 // @namespace    https://github.com/CJ-tpub/chatgpt-long-chat-smooth
-// @version      0.6.10
+// @version      0.6.11
 // @description  优化 ChatGPT 网页长对话/长会话的输入、点击和滚动交互，减少卡顿，让操作更顺滑。
 // @description:en Optimize typing, clicking and scrolling interactions in long ChatGPT web conversations by reducing lag.
 // @homepageURL  https://github.com/CJ-tpub/chatgpt-long-chat-smooth
@@ -25,7 +25,7 @@
     if (topWindow && !Object.prototype.hasOwnProperty.call(window, instanceKey)) {
         // 防止重复加载时叠加多个全局观察器代理和状态集合。
         Object.defineProperty(window, instanceKey, {configurable: false, value: true});
-        const version = '0.6.10';
+        const version = '0.6.11';
         const panelId = 'cgpt-long-chat-lite-panel';
         const noticeId = 'cgpt-long-chat-lite-notice';
         const feedbackHostId = 'cgpt-long-chat-lite-feedback';
@@ -867,6 +867,208 @@
             }
             return false;
         };
+
+        // 2026-12：超大交互式回答挂载时，主输入框每次按键都会触发整棵回答的 React 重算
+        // （实测 10 字符 Task ~1000ms）。轻量输入代理用一个原生 textarea 接管输入，
+        // 打字过程不碰 React；发送/还原时再把文字同步回原输入框。
+        /** @type {{active: boolean, ta: HTMLTextAreaElement | null, hint: HTMLElement | null, composer: HTMLElement | null, prevVisibility: string, suspendedUntil: number}} */
+        const liteComposer = {
+            active: false,
+            ta: null,
+            hint: null,
+            composer: null,
+            prevVisibility: '',
+            suspendedUntil: 0
+        };
+        let liteComposerTimer = 0;
+        const liteComposerHostSelector = 'div.ProseMirror[contenteditable="true"][role="textbox"]';
+        const liteComposerSendSelector = '[data-testid="send-button"], button[aria-label*="发送"]';
+
+        const liteComposerEnabled = () => {
+            if (!location.hostname.endsWith('chatgpt.com')) return false;
+            try {
+                return localStorage.getItem('cgpt-lcl:v1:lite-composer') !== '0';
+            } catch {
+                return true;
+            }
+        };
+
+        /** @returns {HTMLElement | null} */
+        const getMainComposer = () => {
+            const composer = document.querySelector(liteComposerHostSelector);
+            return composer instanceof HTMLElement && !composer.closest('[data-chatgpt-search-unit-key]')
+                ? composer : null;
+        };
+
+        // 只接管「已挂载的助手回答足够重」的会话；轻会话保持原生输入框。
+        const hasHeavyMountedAnswer = () => getAssistantTurns()
+            .some((turn) => turn.querySelectorAll('*').length >= 3000);
+
+        const positionLiteComposer = () => {
+            const {ta, hint, composer} = liteComposer;
+            if (!ta || !hint || !composer || !composer.isConnected) return;
+            const rect = composer.getBoundingClientRect();
+            if (rect.width < 40 || rect.height < 10) return;
+            ta.style.left = rect.left + 'px';
+            ta.style.top = rect.top + 'px';
+            ta.style.width = rect.width + 'px';
+            ta.style.height = Math.max(rect.height, ta.scrollHeight + 8) + 'px';
+            hint.style.left = rect.left + 'px';
+            hint.style.top = (rect.top - 24) + 'px';
+        };
+
+        const deactivateLiteComposer = () => {
+            if (!liteComposer.active) return;
+            const {ta, hint, composer, prevVisibility} = liteComposer;
+            liteComposer.active = false;
+            ta?.remove();
+            hint?.remove();
+            if (composer instanceof HTMLElement) composer.style.visibility = prevVisibility;
+            liteComposer.ta = null;
+            liteComposer.hint = null;
+            liteComposer.composer = null;
+        };
+
+        // 把代理里的文字交给原输入框；send=true 时再触发发送。
+        /** @param {boolean} send */
+        const syncLiteComposer = (send) => {
+            const {ta, composer} = liteComposer;
+            if (!ta || !(composer instanceof HTMLElement) || !composer.isConnected) return;
+            const text = ta.value;
+            if (!text) return;
+            composer.style.visibility = 'visible';
+            composer.focus();
+            const selection = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(composer);
+            range.collapse(false);
+            selection?.removeAllRanges();
+            selection?.addRange(range);
+            document.execCommand('insertText', false, text);
+            ta.value = '';
+            // 发送成功（输入框被清空）才继续用代理；否则把原输入框和文字交还给用户。
+            /** @param {boolean} attempted */
+            const finish = (attempted) => {
+                if (!liteComposer.active) return;
+                const left = (composer.textContent || '').trim();
+                if (attempted && !left) {
+                    composer.style.visibility = 'hidden';
+                    positionLiteComposer();
+                } else {
+                    // 没发出去：暂时让出输入框，避免代理立刻又盖住带有文字的原输入框。
+                    liteComposer.suspendedUntil = performance.now() + 30000;
+                    deactivateLiteComposer();
+                }
+            };
+            if (!send) {
+                finish(false);
+                return;
+            }
+            if (isPageGenerating()) {
+                finish(false);
+                return;
+            }
+            let attempts = 0;
+            const trySend = () => {
+                if (!liteComposer.active) return;
+                const button = document.querySelector(liteComposerSendSelector);
+                if (button instanceof HTMLElement && button.getClientRects().length
+                    && !(button instanceof HTMLButtonElement && button.disabled)) {
+                    button.click();
+                    window.setTimeout(() => finish(true), 700);
+                    return;
+                }
+                if (attempts < 15) {
+                    attempts += 1;
+                    window.setTimeout(trySend, 100);
+                    return;
+                }
+                composer.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+                window.setTimeout(() => finish(true), 700);
+            };
+            window.setTimeout(trySend, 80);
+        };
+
+        const activateLiteComposer = () => {
+            if (liteComposer.active) return;
+            const composer = getMainComposer();
+            if (!composer) return;
+            const rect = composer.getBoundingClientRect();
+            if (rect.width < 40 || rect.height < 10) return;
+            const computed = getComputedStyle(composer);
+            const ta = document.createElement('textarea');
+            ta.id = 'cgpt-lcl-lite-composer';
+            ta.setAttribute('aria-label', '轻量输入');
+            ta.style.cssText = 'position:fixed;z-index:2147483000;box-sizing:border-box;resize:none;outline:none;'
+                + 'padding:' + computed.padding + ';font:' + computed.font + ';line-height:' + computed.lineHeight
+                + ';color:' + computed.color + ';background:' + computed.backgroundColor
+                + ';border:1px solid rgba(127,127,127,.45);border-radius:12px;';
+            const hint = document.createElement('div');
+            hint.textContent = '轻量输入 · Enter 发送 / Shift+Enter 换行 / Esc 还原';
+            hint.style.cssText = 'position:fixed;z-index:2147483000;font:12px/1.4 system-ui,sans-serif;'
+                + 'color:#8a8f98;background:transparent;pointer-events:none;white-space:nowrap;';
+            document.body.append(hint, ta);
+            liteComposer.active = true;
+            liteComposer.ta = ta;
+            liteComposer.hint = hint;
+            liteComposer.composer = composer;
+            liteComposer.prevVisibility = composer.style.visibility;
+            composer.style.visibility = 'hidden';
+            positionLiteComposer();
+            ta.focus();
+            ta.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                    event.preventDefault();
+                    syncLiteComposer(true);
+                } else if (event.key === 'Escape') {
+                    event.preventDefault();
+                    syncLiteComposer(false);
+                    liteComposer.suspendedUntil = performance.now() + 10 * 60 * 1000;
+                    deactivateLiteComposer();
+                }
+            });
+            ta.addEventListener('input', positionLiteComposer);
+        };
+
+        const syncLiteComposerMode = () => {
+            if (!liteComposerEnabled()) {
+                deactivateLiteComposer();
+                return;
+            }
+            if (performance.now() < liteComposer.suspendedUntil) {
+                deactivateLiteComposer();
+                return;
+            }
+            const composer = getMainComposer();
+            if (!composer) {
+                deactivateLiteComposer();
+                return;
+            }
+            const heavy = hasHeavyMountedAnswer();
+            if (liteComposer.active && liteComposer.composer !== composer) {
+                deactivateLiteComposer();
+            }
+            if (heavy && !liteComposer.active) {
+                activateLiteComposer();
+            } else if (!heavy && liteComposer.active) {
+                syncLiteComposer(false);
+                deactivateLiteComposer();
+            } else if (liteComposer.active) {
+                positionLiteComposer();
+            }
+        };
+
+        // 点击真实发送按钮时先同步代理里的文字。
+        document.addEventListener('click', (event) => {
+            if (!liteComposer.active) return;
+            const target = event.target instanceof Element
+                ? event.target.closest(liteComposerSendSelector) : null;
+            if (!target) return;
+            event.preventDefault();
+            event.stopPropagation();
+            syncLiteComposer(true);
+        }, true);
+        window.addEventListener('resize', positionLiteComposer);
 
         // 2026-11 新版页面给每个回合加了 data-talvt-turn-state；complete 表示已结束。
         // 只有已知的进行中取值才当成生成中，未知取值不改变原有判断。
@@ -1869,6 +2071,7 @@
             displayScrollRoot = null;
             displayHealthMisses = 0;
             exitFocusMode();
+            deactivateLiteComposer();
             unshieldTurn();
             restoreAllParked();
             displayEnabled = false;
@@ -2634,6 +2837,7 @@
             if (!displayActivationTimer) {
                 displayActivationTimer = window.setInterval(checkDisplayActivation, 1500);
             }
+            if (!liteComposerTimer) liteComposerTimer = window.setInterval(syncLiteComposerMode, 1200);
             if (!displayHealthTimer) {
                 displayHealthTimer = window.setInterval(reconcileDisplayHealth, 5000);
                 window.addEventListener('pageshow', scheduleDisplayHealthCheck);
