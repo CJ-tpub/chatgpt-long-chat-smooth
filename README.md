@@ -6,16 +6,21 @@
 
 **这是浏览器端的 ChatGPT 网页优化**：只改善页面交互响应，不加速模型生成，也不修改对话内容；不是 API、桌面客户端或模型服务。
 
-## 状态：官方已优化，脚本不再是必需品（2026-11-30）
+## 状态：普通长对话已由官方解决，含交互式回答的长会话仍然需要（2026-12 更新）
 
-ChatGPT 网页版在 2026 年 11 月改为虚拟化渲染：只挂载视口附近的回合，离屏内容直接卸载，外层用固定高度占位。长对话的输入与滚动开销不再随对话长度增长——官方已经把本脚本当年要解决的问题，从渲染层解决了。
+ChatGPT 网页版在 2026 年 11 月改为虚拟化渲染：只挂载视口附近的回合，离屏内容直接卸载，外层用固定高度占位。同一个长会话实测（不加载本脚本），参与渲染的元素从 1.6 万级降到约 2 千，输入时的样式重算从 500–600 ms 降到 100–180 ms。普通长对话的卡顿，官方已经从渲染层解决了。
 
-同一台机器、同一个长会话实测（不加载本脚本）：参与渲染的元素从 1.6 万级降到约 2 千，输入时的样式重算从 500–600 ms 降到 100–180 ms。
+但 2026-12 实测发现，**会话里只要有交互式回答**（滑杆、按钮、图表、测验等内嵌组件），网页每次按键都会把所有交互组件连同整条长回答重渲染一遍，虚拟化帮不上忙，打字、尤其是拼音输入会明显卡顿。这类长会话仍然需要本脚本：
 
-- 新版界面下可以直接停用或卸载本脚本，页面依然流畅。
-- 脚本仍保留给旧版页面、当前挂载的超大单条回答，以及官网优化尚未覆盖的场景；0.6.9 只做这些剩余部分，不再和官网抢活。
-- **例外（2026-12 实测）**：会话里有交互式回答（滑杆、按钮、图表等内嵌组件）时，网页自身会在每次按键时把所有交互组件连同整条长回答重渲染一遍，拼音输入明显卡顿。0.6.15 从根上消除了这次无意义的重渲染：超大交互式回答会话里，拼音 12 字主线程耗时 18.6 s → 0.9 s。
-- 当前版本 0.6.16：在多轮对话之间上下滚动时，不再比不装脚本更卡。
+| 场景 | 不装脚本 | 装脚本（0.6.16） | 建议 |
+| --- | --- | --- | --- |
+| 含超大交互式回答的长会话（10 个滑杆） | 拼音 12 字主线程 18.6 s；菜单弹出 p50 233 ms | 0.9 s；58 ms | **建议安装** |
+| 20 题测验类长会话 | 拼音 12 字主线程 3.8 s | 1.0 s | **建议安装** |
+| 旧版（非虚拟化）页面的长对话 | 每次输入都有上万个节点参与重排 | 旧回答收起、最新回答静态副本 | **建议安装** |
+| 没有交互式回答的普通长对话（新版界面） | 已比较流畅 | 差别不大 | 可装可不装 |
+
+- 脚本默认无感运行：没有面板，不改对话内容；0.6.16 起，跨轮滚动也回到无脚本水平。
+- 如果你只用普通长对话，停用脚本不会明显变卡；只要会话里会出现滑杆、测验、图表这类交互式回答，建议保持开启。
 
 *由 10 月 17 日发布的 DeepSeek V4.1 Flash-1017（deepseekv4.1flash-1017）完成优化；蓝色大肥鱼不只吃白饭了！*
 
@@ -106,7 +111,7 @@ ChatGPT 每次输入或点击，都会触发它自己的布局读取和样式失
 
 ## 适用场景与关键词
 
-适合：ChatGPT 长对话卡顿、长会话输入延迟、菜单点击不跟手、长对话滚动掉帧，以及希望脚本默认开启、无感运行的用户。
+适合：ChatGPT 长对话卡顿、长会话输入延迟、含交互式回答（滑杆、测验、图表）的会话拼音输入卡顿、菜单点击不跟手、长对话滚动掉帧，以及希望脚本默认开启、无感运行的用户。
 
 <details>
 <summary>搜索关键词 / Keywords</summary>
@@ -131,15 +136,21 @@ This is a **browser-side optimization for the ChatGPT web app**: it improves int
 
 *Optimized with DeepSeek V4.1 Flash-1017, released on October 17. The big blue fish is no longer just eating plain rice!*
 
-### Status (November 30, 2026): no longer essential
+### Status (December 2026): solved natively for plain long chats, still needed for chats with interactive answers
 
-ChatGPT web moved to virtualized rendering in November 2026: only turns near the viewport are mounted; off-screen turns are unmounted and replaced with fixed-height spacers. Interaction cost no longer scales with conversation length, so this userscript is no longer required on the current UI.
+ChatGPT web moved to virtualized rendering in November 2026: only turns near the viewport are mounted; off-screen turns are unmounted and replaced with fixed-height spacers. On the same long conversation without the script, rendered elements dropped from ~16k to ~2k, and style recalculation during typing from 500–600 ms to 100–180 ms. Lag in plain long chats has been fixed natively.
 
-Measured on the same long conversation without the script: rendered elements dropped from ~16k to ~2k, and style recalculation during typing from 500–600 ms to 100–180 ms.
+However, measurements in December 2026 show that **as soon as a conversation contains interactive answers** (sliders, buttons, charts, quizzes and other embedded widgets), the page re-renders every widget together with the whole long answer on each keystroke. Virtualization does not help here, and typing, especially with an IME such as Pinyin, lags badly. These conversations still need the script:
 
-It remains available for the old UI, very large single answers, and any cases the native optimization does not cover; you can disable or uninstall it at any time.
+| Scenario | Without script | With script (0.6.16) | Recommendation |
+| --- | --- | --- | --- |
+| Long chat with a very large interactive answer (10 sliders) | 12 Pinyin chars: 18.6 s main thread; menu open p50 233 ms | 0.9 s; 58 ms | **Install** |
+| 20-question quiz conversation | 12 Pinyin chars: 3.8 s main thread | 1.0 s | **Install** |
+| Long chats on the old (non-virtualized) UI | Tens of thousands of nodes re-laid out on every keystroke | Older answers parked, latest answer as a static twin | **Install** |
+| Plain long chats without interactive answers (new UI) | Already fairly smooth | Little difference | Optional |
 
-**Exception (measured December 2026)**: in conversations with interactive answers (sliders, buttons, charts), the page re-renders every interactive widget together with the whole long answer on each keystroke, so IME (e.g. Pinyin) typing lags badly. Version 0.6.15 removes that pointless re-render at its root: in a conversation with a very large interactive answer, main-thread time for 12 Pinyin characters dropped from 18.6 s to 0.9 s.
+- The script stays invisible: no panel, no content changes. Since 0.6.16, scrolling across turns also matches the no-script baseline.
+- If you only use plain long chats, disabling the script will not make things noticeably slower; if your conversations include sliders, quizzes or charts, keep it enabled.
 
 The script is on by default and no longer waits for a conversation to reach a certain node count. Once a complete answer appears, it waits for the answer to stabilize before applying. Older answers are parked only in genuinely heavy multi-answer threads, so short chats are left mostly intact.
 
