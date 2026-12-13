@@ -14,7 +14,8 @@ ChatGPT 网页版在 2026 年 11 月改为虚拟化渲染：只挂载视口附�
 
 - 新版界面下可以直接停用或卸载本脚本，页面依然流畅。
 - 脚本仍保留给旧版页面、当前挂载的超大单条回答，以及官网优化尚未覆盖的场景；0.6.9 只做这些剩余部分，不再和官网抢活。
-- 已安装用户不会收到破坏性改动；当前版本 0.6.11 新增「超大交互式回答的轻量输入」；轻会话不受影响。
+- **例外（2026-12 实测）**：会话里有交互式回答（滑杆、按钮、图表等内嵌组件）时，网页自身会在每次按键时把所有交互组件连同整条长回答重渲染一遍，拼音输入明显卡顿。0.6.15 从根上消除了这次无意义的重渲染：超大交互式回答会话里，拼音 12 字主线程耗时 18.6 s → 0.9 s。
+- 当前版本 0.6.16：在多轮对话之间上下滚动时，不再比不装脚本更卡。
 
 *由 10 月 17 日发布的 DeepSeek V4.1 Flash-1017（deepseekv4.1flash-1017）完成优化；蓝色大肥鱼不只吃白饭了！*
 
@@ -22,7 +23,11 @@ ChatGPT 网页版在 2026 年 11 月改为虚拟化渲染：只挂载视口附�
 
 ## 最近更新
 
-**0.6.14：撤回轻量输入层**——0.6.11–0.6.13 的输入框替换会破坏原生交互，已完全撤回，恢复 0.6.10 的稳定行为。
+**0.6.16：修复多轮对话之间滚动的额外卡顿**——新版页面的虚拟列表已经卸载屏幕外回合，旧的 content-visibility 层却还在给已挂载的较早回答打标记，滚动时反复重算样式。0.6.16 让原生虚拟列表里的回答不再打标记：超大交互式回答会话的滚动卡顿总量 476.5 → 298.5 ms（无脚本 344.5 ms），样式重算 244.5 → 66.5 ms。
+
+**0.6.15（随 0.6.16 一起发布）：根治交互式回答会话里的逐字卡顿**——网页每次按键都会重新发布一组「数据没变、只有函数换新」的快照，交互组件因此整条回答重渲染。脚本在 React 取快照的入口只消除这一种假变化，不替换、不遮挡输入框；拼音输入主线程耗时 −74%～−95%。
+
+0.6.14：撤回轻量输入层——0.6.11–0.6.13 的输入框替换会破坏原生交互，已完全撤回，恢复 0.6.10 的稳定行为。
 
 0.6.13：轻量输入默认关闭 + 定位修复——修正空输入框时的细条；需要时用 `localStorage['cgpt-lcl:v1:lite-composer']='1'` 开启。
 
@@ -91,6 +96,9 @@ ChatGPT 每次输入或点击，都会触发它自己的布局读取和样式失
 - 最新回答包含输入框、下拉框或可编辑区域时，脚本会保留原回答、不建立静态副本（这类控件复制后无法输入）；只带引用角标 `span[role="button"]` 的回答仍使用副本，引用弹层通过「先恢复原节点再转发点击」正常工作。
 - 回答正在流式生成、重新生成时，脚本会先显示原节点，稳定后再应用；生成过程中看到原始回答是预期行为。
 - ChatGPT 前端结构改版可能导致脚本无法识别；只有轻量显示连续初始化失败、退避重试仍未恢复时，右下角才会出现临时提示，页面保持原样。
+- 0.6.15 的拼音卡顿修复通过 React DevTools 的标准接入点工作，与 React DevTools 扩展兼容。若脚本注入晚于页面初始化（通常是刚安装、尚未刷新），本次不生效，刷新即可。
+- 跨轮滚动时仍可能有的卡顿来自 ChatGPT 自身：交互式回答移出、移回渲染窗口时，官方会销毁并重建组件、整棵重渲染（每次 150–200 ms）。绕开它需要伪造页面内部协议，脚本不做。
+- 在「底部上方挂着超大交互式回答」的会话里，按 Esc 关闭模型菜单约 300 ms，与不装脚本相同（网页弹层移除时整页重算样式）。打开菜单不受影响。
 
 ## 隐私
 
@@ -129,11 +137,16 @@ ChatGPT web moved to virtualized rendering in November 2026: only turns near the
 
 Measured on the same long conversation without the script: rendered elements dropped from ~16k to ~2k, and style recalculation during typing from 500–600 ms to 100–180 ms.
 
-It remains available for the old UI, very large single answers, and any cases the native optimization does not cover. Version 0.6.9 still works; you can disable or uninstall it at any time.
+It remains available for the old UI, very large single answers, and any cases the native optimization does not cover; you can disable or uninstall it at any time.
+
+**Exception (measured December 2026)**: in conversations with interactive answers (sliders, buttons, charts), the page re-renders every interactive widget together with the whole long answer on each keystroke, so IME (e.g. Pinyin) typing lags badly. Version 0.6.15 removes that pointless re-render at its root: in a conversation with a very large interactive answer, main-thread time for 12 Pinyin characters dropped from 18.6 s to 0.9 s.
 
 The script is on by default and no longer waits for a conversation to reach a certain node count. Once a complete answer appears, it waits for the answer to stabilize before applying. Older answers are parked only in genuinely heavy multi-answer threads, so short chats are left mostly intact.
 
 ### What's new
+
+- **0.6.16**: scrolling up and down across turns is no longer jankier than without the script. On the new virtualized UI, the old content-visibility layer kept tagging already-mounted older answers, so every scroll step re-styled whole answers. Answers inside the native virtual list are no longer tagged: scroll jank on a large interactive conversation dropped from 476.5 ms to 298.5 ms (no script: 344.5 ms), style recalculation from 244.5 ms to 66.5 ms.
+- **0.6.15** (shipped together with 0.6.16): fixes per-keystroke lag in conversations with interactive answers. The page republished a snapshot on every keystroke in which only function identities changed; the script neutralizes exactly that fake change at React's snapshot entry point, without replacing or covering the input box. Pinyin typing main-thread time −74% to −95%.
 
 Full changelog: [CHANGELOG.md](CHANGELOG.md). Per-version notes are also listed on [Greasy Fork](https://greasyfork.org/zh-CN/scripts/601032/versions).
 
@@ -188,6 +201,9 @@ Notes:
 - When the latest answer contains inputs, selects or editable regions, the script keeps the original answer and does not build a twin (those controls cannot work inside a copy). Answers that only contain citation chips (`span[role="button"]`) still use the twin; citation popovers work by restoring the original node before forwarding the click.
 - Streaming or regenerating answers temporarily show the original node; this is expected.
 - A ChatGPT frontend change may make the structure unrecognized; a temporary notice appears only after repeated real initialization failures and retries, and the page is left untouched.
+- The 0.6.15 typing fix hooks in through React DevTools' standard entry point and stays compatible with the React DevTools extension. If the script is injected after the page initializes (usually right after installing, before a refresh), it is inactive until you refresh.
+- Remaining jank while scrolling across turns comes from ChatGPT itself: interactive answers are destroyed and rebuilt (150–200 ms each) when they leave and re-enter the render window. Working around it would mean faking the page's internal protocol, which the script does not do.
+- In conversations with a very large interactive answer mounted just above the bottom, closing the model menu with Esc takes about 300 ms, the same as without the script (the page restyles everything when the popover is removed). Opening menus is unaffected.
 
 ### Privacy
 

@@ -2,7 +2,7 @@
 // @name         ChatGPT 网页长对话交互卡顿优化
 // @name:en      ChatGPT Web Long Chat Interaction Optimizer
 // @namespace    https://github.com/CJ-tpub/chatgpt-long-chat-smooth
-// @version      0.6.14
+// @version      0.6.16
 // @description  优化 ChatGPT 网页长对话/长会话的输入、点击和滚动交互，减少卡顿，让操作更顺滑。
 // @description:en Optimize typing, clicking and scrolling interactions in long ChatGPT web conversations by reducing lag.
 // @homepageURL  https://github.com/CJ-tpub/chatgpt-long-chat-smooth
@@ -25,7 +25,7 @@
     if (topWindow && !Object.prototype.hasOwnProperty.call(window, instanceKey)) {
         // 防止重复加载时叠加多个全局观察器代理和状态集合。
         Object.defineProperty(window, instanceKey, {configurable: false, value: true});
-        const version = '0.6.14';
+        const version = '0.6.16';
         const panelId = 'cgpt-long-chat-lite-panel';
         const noticeId = 'cgpt-long-chat-lite-notice';
         const feedbackHostId = 'cgpt-long-chat-lite-feedback';
@@ -59,7 +59,7 @@
         const recentCount = 4;
         const layerStorageKey = 'cgpt-lcl:v3:layers';
 
-        /** @typedef {{damper: boolean, composer: boolean, contentVisibility: boolean, display: boolean}} LayerState */
+        /** @typedef {{damper: boolean, composer: boolean, contentVisibility: boolean, display: boolean, snapshot: boolean}} LayerState */
         /** @type {LayerState} */
         const layers = readLayerState();
         let totalEnabled = true;
@@ -119,6 +119,8 @@
             roBypassedConstructs: 0,
             roCoalesced: 0,
             roMaxPerSecond: 0,
+            moEditableBypass: 0,
+            roEditableBypass: 0,
             /** @type {Map<string, number>} */
             targets: new Map()
         };
@@ -126,7 +128,7 @@
         /** @returns {LayerState} */
         function readLayerState() {
             // 0.4.0 极简版没有用户开关；忽略旧版 sessionStorage，避免升级后沿用“关闭”状态。
-            return {damper: true, composer: false, contentVisibility: true, display: true};
+            return {damper: true, composer: false, contentVisibility: true, display: true, snapshot: true};
         }
 
         function saveLayerState() {
@@ -150,6 +152,16 @@
             }
             return options?.subtree === true
                 && (element === document.documentElement || element === document.body);
+        }
+
+        // 观察可编辑区（ProseMirror 等输入框）的观察器一律直通：编辑器依赖及时的 DOM 变化与 takeRecords() 维持选区和组字状态。
+        /** @param {any} target */
+        function isEditableTarget(target) {
+            if (!(target instanceof Node)) return false;
+            const element = target instanceof Element ? target : target.parentElement;
+            if (!element) return false;
+            const host = element.closest('[contenteditable]');
+            return host !== null && host.getAttribute('contenteditable') !== 'false';
         }
 
         /** @param {any} state @param {MutationRecord[]} records */
@@ -195,7 +207,8 @@
                         calls: 0,
                         pending: [],
                         timer: 0,
-                        passthrough: false
+                        passthrough: false,
+                        editable: false
                     };
                     const observer = new target((records) => {
                         damperStats.moCalls += 1;
@@ -207,7 +220,7 @@
                         state.calls += 1;
                         damperStats.moMaxPerSecond = Math.max(damperStats.moMaxPerSecond, state.calls);
                         const storm = state.wide || state.calls > 20;
-                        if (!layers.damper || state.passthrough || !storm) {
+                        if (!layers.damper || state.passthrough || state.editable || !storm) {
                             deliverMutation(state, records);
                             return;
                         }
@@ -228,12 +241,30 @@
                     const nativeObserve = observer.observe.bind(observer);
                     observer.observe = (node, options) => {
                         state.wide = isDocumentWideTarget(node, options);
+                        if (!state.editable && isEditableTarget(node)) {
+                            state.editable = true;
+                            damperStats.moEditableBypass += 1;
+                            flushMutation(state);
+                        }
                         const key = describeTarget(node instanceof Element ? node : null);
                         if (state.wide) damperStats.targets.set(key, (damperStats.targets.get(key) ?? 0) + 1);
                         const result = nativeObserve(node, options);
                         // 只有真正开始观察时才保留状态；同一个观察器重新 observe 时重新登记。
                         observerStates.add(state);
                         return result;
+                    };
+                    // 合并期间暂存的记录也必须能被 takeRecords() 取走（ProseMirror 等在 flush 时依赖它），否则会丢更新或重复投递。
+                    const nativeTakeRecords = observer.takeRecords.bind(observer);
+                    observer.takeRecords = () => {
+                        const fresh = nativeTakeRecords();
+                        if (!state.pending.length) return fresh;
+                        if (state.timer) {
+                            window.clearTimeout(state.timer);
+                            state.timer = 0;
+                        }
+                        const pending = state.pending;
+                        state.pending = [];
+                        return fresh.length ? pending.concat(fresh) : pending;
                     };
                     const nativeDisconnect = observer.disconnect.bind(observer);
                     observer.disconnect = () => {
@@ -267,7 +298,8 @@
                             pending: new Map(),
                             observedTargets: new Set(),
                             timer: 0,
-                            passthrough: false
+                            passthrough: false,
+                            editable: false
                         };
                         const observer = new target((entries) => {
                             damperStats.roCalls += 1;
@@ -279,7 +311,7 @@
                             state.calls += 1;
                             damperStats.roMaxPerSecond = Math.max(damperStats.roMaxPerSecond, state.calls);
                             const storm = state.calls > 30;
-                            if (!layers.damper || state.passthrough || !storm) {
+                            if (!layers.damper || state.passthrough || state.editable || !storm) {
                                 try { original(entries, observer); } catch (error) { window.setTimeout(() => { throw error; }, 0); }
                                 return;
                             }
@@ -297,6 +329,10 @@
                         state.observer = observer;
                         const nativeObserve = observer.observe.bind(observer);
                         observer.observe = (node, options) => {
+                            if (!state.editable && isEditableTarget(node)) {
+                                state.editable = true;
+                                damperStats.roEditableBypass += 1;
+                            }
                             const result = nativeObserve(node, options);
                             state.observedTargets.add(node);
                             observerStates.add(state);
@@ -364,6 +400,259 @@
             installDamper();
             installAttributeGuard();
         }
+
+        // L0：外部存储快照稳定。
+        // 实测根因（2026-12，含交互组件的长会话）：输入框每次按键都会重新发布一组「函数集合」快照
+        // （如 {prefill_composer, navigate_to_feature, ...}），数据不变、只是函数换成了新闭包；
+        // 每个交互组件宿主经 useSyncExternalStore 订阅了它，于是每个字都把整条长回答连同组件树重渲染一遍。
+        // 这里在 React 取快照的入口做最小修正：仅当快照是「普通对象 + 只含原始值与函数 + 原始值全同 + 只有函数身份变化」时，
+        // 继续返回上一份稳定对象；其中的函数是蹦床，永远调用最新闭包。任何数据变化都原样直通。
+        const snapshotStats = {hooked: false, refs: 0, dispatchers: 0, restored: 0, wrapped: 0, stabilized: 0, rebuilt: 0, errors: 0};
+        function installSnapshotStabilizer() {
+            const maxKeys = 64;
+            const notEligible = {};
+            /** @type {WeakMap<object, any>} */
+            const byRaw = new WeakMap();
+            /** @type {WeakMap<Function, Function>} */
+            const wrappers = new WeakMap();
+            /** @type {WeakSet<object>} */
+            const patchedDispatchers = new WeakSet();
+            /** @type {WeakSet<object>} */
+            const hookedRefs = new WeakSet();
+            /** @param {any} value */
+            const isPrimitive = (value) => value === null || (typeof value !== 'object' && typeof value !== 'function');
+            /** @param {any} raw @returns {string[] | null} */
+            const eligibleKeys = (raw) => {
+                const names = Object.getOwnPropertyNames(raw);
+                if (!names.length || names.length > maxKeys || Object.getOwnPropertySymbols(raw).length) return null;
+                let hasFunction = false;
+                for (const name of names) {
+                    const descriptor = Object.getOwnPropertyDescriptor(raw, name);
+                    if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) return null;
+                    if (typeof descriptor.value === 'function') hasFunction = true;
+                    else if (!isPrimitive(descriptor.value)) return null;
+                }
+                return hasFunction ? names : null;
+            };
+            /** @param {any} previous @param {string[]} previousKeys @param {any} raw @param {string[]} keys */
+            const onlyFunctionsChanged = (previous, previousKeys, raw, keys) => {
+                if (keys.length !== previousKeys.length) return false;
+                let functionChanged = false;
+                for (let index = 0; index < keys.length; index += 1) {
+                    const key = keys[index];
+                    if (key !== previousKeys[index]) return false;
+                    const before = previous[key];
+                    const after = raw[key];
+                    if (Object.is(before, after)) continue;
+                    if (typeof before === 'function' && typeof after === 'function') {
+                        functionChanged = true;
+                        continue;
+                    }
+                    return false;
+                }
+                return functionChanged;
+            };
+            // 稳定对象是「最新原始对象」的活视图：键与顺序相同，读任何键都返回最新原始对象上的值
+            // （函数就是最新闭包本身），所以函数自带的属性、instanceof、length 都与原对象一致。
+            /** @param {any} lineage @param {any} raw @param {string[]} keys */
+            const buildStable = (lineage, raw, keys) => {
+                const stable = Object.create(Object.getPrototypeOf(raw));
+                for (const key of keys) {
+                    Object.defineProperty(stable, key, {
+                        configurable: true,
+                        enumerable: true,
+                        get() { return lineage.latest[key]; },
+                        /** @param {any} value */
+                        set(value) { lineage.latest[key] = value; }
+                    });
+                }
+                return stable;
+            };
+            /** @param {any} getSnapshot */
+            const stabilizeGetSnapshot = (getSnapshot) => {
+                if (typeof getSnapshot !== 'function') return getSnapshot;
+                const cached = wrappers.get(getSnapshot);
+                if (cached) return cached;
+                // 连续性只跟随同一个 getSnapshot（React Compiler 记忆化后跨渲染稳定）；内联闭包每次新建，自然不做替换。
+                /** @type {{previous: any, lineage: any}} */
+                const cell = {previous: null, lineage: null};
+                /** @param {object} raw */
+                const stabilize = (raw) => {
+                    const known = byRaw.get(raw);
+                    if (known === notEligible) return raw;
+                    if (known) {
+                        known.lineage.latest = raw;
+                        cell.previous = raw;
+                        cell.lineage = known.lineage;
+                        return known.stable;
+                    }
+                    const proto = Object.getPrototypeOf(raw);
+                    const plain = proto === Object.prototype || proto === null;
+                    const keys = plain ? eligibleKeys(raw) : null;
+                    if (!keys) {
+                        // 数组、类实例等判定本身很便宜，不缓存；普通对象缓存判定结果，避免反复扫描。
+                        if (plain) byRaw.set(raw, notEligible);
+                        cell.previous = null;
+                        cell.lineage = null;
+                        return raw;
+                    }
+                    const lineage = cell.lineage;
+                    if (cell.previous && lineage && onlyFunctionsChanged(cell.previous, lineage.keys, raw, keys)) {
+                        lineage.latest = raw;
+                        byRaw.set(raw, {stable: lineage.stable, lineage});
+                        cell.previous = raw;
+                        snapshotStats.stabilized += 1;
+                        return lineage.stable;
+                    }
+                    /** @type {any} */
+                    const fresh = {keys, latest: raw, stable: null};
+                    fresh.stable = buildStable(fresh, raw, keys);
+                    byRaw.set(raw, {stable: fresh.stable, lineage: fresh});
+                    cell.previous = raw;
+                    cell.lineage = fresh;
+                    snapshotStats.rebuilt += 1;
+                    return fresh.stable;
+                };
+                /** @this {any} */
+                const wrapped = function () {
+                    const raw = getSnapshot.apply(this, arguments);
+                    // 原始值直接返回且不打断连续性：输入框「先注销再注册」绑定时，快照会短暂变成 undefined。
+                    if (raw === null || typeof raw !== 'object') return raw;
+                    try {
+                        return stabilize(raw);
+                    } catch {
+                        snapshotStats.errors += 1;
+                        return raw;
+                    }
+                };
+                wrappers.set(getSnapshot, wrapped);
+                snapshotStats.wrapped += 1;
+                return wrapped;
+            };
+            /** @param {any} dispatcher */
+            const patchDispatcher = (dispatcher) => {
+                if (!dispatcher || typeof dispatcher !== 'object' || patchedDispatchers.has(dispatcher)) return false;
+                patchedDispatchers.add(dispatcher);
+                const original = dispatcher.useSyncExternalStore;
+                if (typeof original !== 'function') return false;
+                /** @this {any} @param {any} subscribe @param {any} getSnapshot @param {any} getServerSnapshot */
+                dispatcher.useSyncExternalStore = function (subscribe, getSnapshot, getServerSnapshot) {
+                    const stableGet = stabilizeGetSnapshot(getSnapshot);
+                    // 常见写法 useSyncExternalStore(sub, get, get)：服务端快照用同一个包装，水合前后结果一致。
+                    return original.call(this, subscribe, stableGet, getServerSnapshot === getSnapshot ? stableGet : getServerSnapshot);
+                };
+                snapshotStats.dispatchers += 1;
+                return true;
+            };
+            /** @param {any} internals */
+            const hookRenderer = (internals) => {
+                const ref = internals && internals.currentDispatcherRef;
+                if (!ref || typeof ref !== 'object' || hookedRefs.has(ref)) return;
+                // React 19 为 ReactSharedInternals.H；React 18 为 ReactCurrentDispatcher.current。
+                const key = 'H' in ref ? 'H' : ('current' in ref ? 'current' : '');
+                if (!key) return;
+                const descriptor = Object.getOwnPropertyDescriptor(ref, key);
+                if (!descriptor || !descriptor.configurable || !('value' in descriptor)) return;
+                hookedRefs.add(ref);
+                snapshotStats.refs += 1;
+                let current = ref[key];
+                // 生产版 React 共 4 个 dispatcher（ContextOnly / Mount / Update / Rerender）：只在启动期用访问器认出它们，
+                // 认全后恢复成普通属性。不设超时恢复：Rerender 只在渲染期更新时才出现，提前恢复会让它漏包装。
+                let seen = patchDispatcher(current) ? 1 : 0;
+                let restored = false;
+                const restore = () => {
+                    if (restored) return;
+                    restored = true;
+                    snapshotStats.restored += 1;
+                    Object.defineProperty(ref, key, {configurable: true, enumerable: descriptor.enumerable, writable: true, value: current});
+                };
+                Object.defineProperty(ref, key, {
+                    configurable: true,
+                    enumerable: descriptor.enumerable,
+                    get() { return current; },
+                    /** @param {any} value */
+                    set(value) {
+                        current = value;
+                        if (!patchDispatcher(value)) return;
+                        seen += 1;
+                        if (seen >= 4) restore();
+                    }
+                });
+                snapshotStats.hooked = true;
+            };
+            const hookName = '__REACT_DEVTOOLS_GLOBAL_HOOK__';
+            /** @param {any} hook */
+            const adoptHook = (hook) => {
+                if (!hook || typeof hook !== 'object') return;
+                try {
+                    if (typeof hook.inject === 'function' && !hook.__cgptLclWrapped) {
+                        const originalInject = hook.inject;
+                        /** @this {any} @param {any} internals */
+                        hook.inject = function (internals) {
+                            try { hookRenderer(internals); } catch { snapshotStats.errors += 1; }
+                            return originalInject.apply(this, arguments);
+                        };
+                        Object.defineProperty(hook, '__cgptLclWrapped', {value: true});
+                    }
+                    // 钩子先于本脚本拿到 React 时，已注入的渲染器也补上。
+                    const renderers = hook.renderers;
+                    if (renderers && typeof renderers.forEach === 'function') {
+                        renderers.forEach((/** @type {any} */ internals) => {
+                            try { hookRenderer(internals); } catch { snapshotStats.errors += 1; }
+                        });
+                    }
+                } catch {
+                    snapshotStats.errors += 1;
+                }
+            };
+            try {
+                const win = /** @type {any} */ (window);
+                if (win[hookName]) {
+                    // 已有 React DevTools 钩子：只包装 inject，不替换。
+                    adoptHook(win[hookName]);
+                } else {
+                    let nextId = 0;
+                    /** @type {any} */
+                    const hook = {
+                        supportsFiber: true,
+                        renderers: new Map(),
+                        /** @param {any} internals */
+                        inject(internals) {
+                            nextId += 1;
+                            hook.renderers.set(nextId, internals);
+                            return nextId;
+                        },
+                        onCommitFiberRoot() {},
+                        onCommitFiberUnmount() {},
+                        onPostCommitFiberRoot() {}
+                    };
+                    adoptHook(hook);
+                    let currentHook = hook;
+                    // 定义在 Window.prototype 上而不是 window 自身：真正的 React DevTools 安装前会检查
+                    // window.hasOwnProperty，这样不会挡住它；React 读全局变量时照样能经原型链取到本钩子。
+                    Object.defineProperty(Object.getPrototypeOf(window), hookName, {
+                        configurable: true,
+                        enumerable: false,
+                        get() { return currentHook; },
+                        /** @param {any} value */
+                        set(value) {
+                            currentHook = value;
+                            adoptHook(value);
+                        }
+                    });
+                }
+                // DevTools 等扩展可能在本脚本之后才装上自己的钩子：页面解析期间再补包装一次。
+                const catchUp = () => {
+                    adoptHook(win[hookName]);
+                    if (document.readyState === 'complete') document.removeEventListener('readystatechange', catchUp);
+                };
+                document.addEventListener('readystatechange', catchUp);
+                window.setTimeout(catchUp, 0);
+            } catch {
+                snapshotStats.errors += 1;
+            }
+        }
+        if (layers.snapshot) installSnapshotStabilizer();
 
         /** @type {Map<HTMLElement, {value: string, priority: string, hadStyle: boolean, hadClass: boolean}>} */
         const marked = new Map();
@@ -477,6 +766,9 @@
             roCoalesced: damperStats.roCoalesced,
             roMaxPerSecond: damperStats.roMaxPerSecond,
             attributeWritesSkipped,
+            moEditableBypass: damperStats.moEditableBypass,
+            roEditableBypass: damperStats.roEditableBypass,
+            snapshotStabilizer: {...snapshotStats},
             activeObserverStates: observerStates.size,
             topTargets: Array.from(damperStats.targets.entries())
                 .sort((a, b) => b[1] - a[1]).slice(0, 10)
@@ -549,6 +841,9 @@
             marked.clear();
         };
 
+        // 原生虚拟化容器：旧属性 data-virtualized-turn-content 已不再出现，新版页面每个回合包在 data-virtualized-turn 里。
+        const nativeVirtualizedSelector = '[data-virtualized-turn-content], [data-virtualized-turn]';
+
         // 批量读取新容器的高度，再统一写样式，避免交错读写引起反复排版。
         const synchronize = () => {
             syncTimer = 0;
@@ -557,9 +852,9 @@
             messageCount = messages.length;
             const historical = new Set(messages.slice(0, -recentCount));
 
-            // 会话切换、消息删除或容器进入最近四条时，撤销此前的局部标记。
+            // 会话切换、消息删除、容器进入最近四条或落入原生虚拟化回合时，撤销此前的局部标记。
             for (const [element, original] of marked) {
-                if (historical.has(element) && element.isConnected) continue;
+                if (historical.has(element) && element.isConnected && !element.closest(nativeVirtualizedSelector)) continue;
                 element.classList.remove(marker);
                 if (original.value) element.style.setProperty(heightProperty, original.value, original.priority);
                 else element.style.removeProperty(heightProperty);
@@ -572,7 +867,9 @@
             for (const element of historical) {
                 if (!(element instanceof HTMLElement) || marked.has(element)) continue;
                 // 已有原生虚拟化或隐藏机制的容器交给网页处理，不强行展开或接管。
-                if (element.closest('[data-virtualized-turn-content]')) continue;
+                // 新版页面（2026-11 起）屏幕外回合已被虚拟列表卸载；再给已挂载的回答打 content-visibility，
+                // 滚动时窗口一移动就整棵子树重算样式（实测 6b1d13fc 样式重算 ×3.6、卡顿 +60%），没有收益。
+                if (element.closest(nativeVirtualizedSelector)) continue;
                 const computed = getComputedStyle(element);
                 if (computed.contentVisibility === 'auto' || computed.contentVisibility === 'hidden') continue;
                 const height = element.getBoundingClientRect().height
@@ -1116,6 +1413,20 @@
         };
 
         /**
+         * 用户在原回答里有未折叠的选区（正在拖选、准备复制或引用）。
+         * 此时建副本会把原节点隐藏，选区随之从屏幕上消失、浮层也会缺项；等选区清掉再建。
+         * @param {HTMLElement | null} turn
+         * @returns {boolean}
+         */
+        const hasSelectionInside = (turn) => {
+            if (!turn || !turn.isConnected) return false;
+            const selection = window.getSelection();
+            if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false;
+            const {anchorNode, focusNode} = selection;
+            return Boolean((anchorNode && turn.contains(anchorNode)) || (focusNode && turn.contains(focusNode)));
+        };
+
+        /**
          * 把副本里的写作块降级为只读预览，并记录序号供释放时反查。
          * @param {HTMLElement} clone
          */
@@ -1179,6 +1490,7 @@
         const canShieldNow = (turn) => {
             if (performance.now() < shieldAllowedAt) return false;
             if (isEditingInside(turn)) return false;
+            if (hasSelectionInside(turn)) return false;
             if (hasOpenPopupOutside(turn)) return false;
             if (performance.now() < keyboardIntentUntil
                 && turn && turn.isConnected && turn.contains(document.activeElement)) return false;
