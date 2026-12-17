@@ -2,7 +2,7 @@
 // @name         ChatGPT 网页长对话交互卡顿优化
 // @name:en      ChatGPT Web Long Chat Interaction Optimizer
 // @namespace    https://github.com/CJ-tpub/chatgpt-long-chat-smooth
-// @version      0.6.16
+// @version      0.6.17
 // @description  优化 ChatGPT 网页长对话/长会话的输入、点击和滚动交互，减少卡顿，让操作更顺滑。
 // @description:en Optimize typing, clicking and scrolling interactions in long ChatGPT web conversations by reducing lag.
 // @homepageURL  https://github.com/CJ-tpub/chatgpt-long-chat-smooth
@@ -25,7 +25,7 @@
     if (topWindow && !Object.prototype.hasOwnProperty.call(window, instanceKey)) {
         // 防止重复加载时叠加多个全局观察器代理和状态集合。
         Object.defineProperty(window, instanceKey, {configurable: false, value: true});
-        const version = '0.6.16';
+        const version = '0.6.17';
         const panelId = 'cgpt-long-chat-lite-panel';
         const noticeId = 'cgpt-long-chat-lite-notice';
         const feedbackHostId = 'cgpt-long-chat-lite-feedback';
@@ -408,6 +408,35 @@
         // 这里在 React 取快照的入口做最小修正：仅当快照是「普通对象 + 只含原始值与函数 + 原始值全同 + 只有函数身份变化」时，
         // 继续返回上一份稳定对象；其中的函数是蹦床，永远调用最新闭包。任何数据变化都原样直通。
         const snapshotStats = {hooked: false, refs: 0, dispatchers: 0, restored: 0, wrapped: 0, stabilized: 0, rebuilt: 0, errors: 0};
+        // 只标记交互回答本身的空快照订阅。其他组件可能用空对象的身份传递状态。
+        /** @type {WeakMap<Function, object>} */
+        const dilEmptySnapshots = new WeakMap();
+        const markDilSnapshots = () => {
+            try {
+                for (const host of document.querySelectorAll('main [data-dil-source-message-id] > div')) {
+                    const key = Object.keys(host).find(name => name.startsWith('__reactFiber$'));
+                    if (!key) continue;
+                    // 只读宿主到回答组件的祖先链，不遍历整个 React 树。
+                    let fiber = /** @type {Record<string, any>} */ (/** @type {unknown} */ (host))[key];
+                    for (; fiber; fiber = fiber.return) {
+                        const props = fiber.memoizedProps;
+                        if (!props?.dilComponents || !props.assistantMessageId || !props.turn) continue;
+                        for (let hook = fiber.memoizedState; hook; hook = hook.next) {
+                            const queue = hook.queue;
+                            const value = queue?.value;
+                            if (typeof queue?.getSnapshot === 'function' && value && typeof value === 'object'
+                                && Object.getPrototypeOf(value) === Object.prototype && !Reflect.ownKeys(value).length) {
+                                dilEmptySnapshots.set(queue.getSnapshot, value);
+                            }
+                        }
+                        break;
+                    }
+                }
+            } catch {
+                // 网页内部结构变化时，保留原有输入和显示逻辑。
+                snapshotStats.errors += 1;
+            }
+        };
         function installSnapshotStabilizer() {
             const maxKeys = 64;
             const notEligible = {};
@@ -516,6 +545,18 @@
                 /** @this {any} */
                 const wrapped = function () {
                     const raw = getSnapshot.apply(this, arguments);
+                    // 拼音组字会反复发布新的空对象。仅复用同一订阅连续的空值，数据变化立即放行。
+                    const empty = dilEmptySnapshots.get(wrapped);
+                    // 输入框临时注销时照常返回 undefined，重新注册后仍可复用空快照。
+                    if (empty && raw !== undefined) {
+                        try {
+                            if (raw && typeof raw === 'object' && Object.getPrototypeOf(raw) === Object.prototype
+                                && !Reflect.ownKeys(raw).length && !Reflect.ownKeys(empty).length) return empty;
+                        } catch {
+                            snapshotStats.errors += 1;
+                        }
+                        dilEmptySnapshots.delete(wrapped);
+                    }
                     // 原始值直接返回且不打断连续性：输入框「先注销再注册」绑定时，快照会短暂变成 undefined。
                     if (raw === null || typeof raw !== 'object') return raw;
                     try {
@@ -1114,8 +1155,11 @@
         // 写作块是例外：降级成只读预览后可以安全克隆，点击时再放出原节点。
         // 引用角标 span[role=button] 不属于这一类：点击时语义定位后转发，弹层位置正确。
         // 并入同一入口（而非新增判断），刷新与健康检查会自动保持一致。
+        // 记录因静态副本撑高虚拟化页面而离底的原节点，避免反复克隆/撤销。
+        /** @type {WeakSet<HTMLElement>} */
+        const cloneOffBottomTurns = new WeakSet();
         /** @param {HTMLElement} turn @returns {boolean} */
-        const hasUncloneableContent = (turn) => Boolean(turn.querySelector(
+        const hasUncloneableContent = (turn) => cloneOffBottomTurns.has(turn) || Boolean(turn.querySelector(
             'input:not([type="hidden"]), textarea, select,'
             + ' [contenteditable]:not([contenteditable="false"]):not(.ProseMirror[contenteditable="true"][role="textbox"]),'
             + ' [role="slider"], [role="spinbutton"], [role="scrollbar"], [draggable="true"],'
@@ -1540,6 +1584,9 @@
             const displayPriority = turn.style.getPropertyPriority('display');
             const turnHeight = turn.getBoundingClientRect().height;
             const signature = turn.textContent?.length ?? 0;
+            // 虚拟化页面在底部建副本：记录建副本前的底位，插入副本后若同步离底，说明是副本撑高了页面。
+            const virtualizedBeforeShield = hasVirtualizedTurns();
+            const atBottomBeforeShield = virtualizedBeforeShield && atScrollBottom();
             shieldContentLength = signature;
             watchContentGrowth(turn);
             const clone = /** @type {HTMLElement} */ (turn.cloneNode(true));
@@ -1741,6 +1788,11 @@
                 requestAnimationFrame(retryTick);
             }, true);
             shieldState = {turn, clone, signature, turnHeight, displayValue, displayPriority, messageId: turnId(turn)};
+            if (virtualizedBeforeShield && atBottomBeforeShield && !atScrollBottom()) {
+                cloneOffBottomTurns.add(turn);
+                unshieldTurn();
+                return;
+            }
             // 专注模式期间副本被重建：新副本必须同样是隐藏的。
             // 必须放在 adjustCloneHeight() 之后——先隐藏会让高度量成 0，
             // margin-bottom 会被补偿一整个回答的高度，退出后留下大块空白。
@@ -2029,6 +2081,7 @@
             if (!displayEnabled || !totalEnabled || !layers.display) return;
             if (performance.now() < displayPausedUntil) return;
             displayCounters.refresh += 1;
+            if (layers.snapshot) markDilSnapshots();
             repairDisplay();
             const assistants = getAssistantTurns();
             if (!assistants.length) return;
@@ -2043,7 +2096,13 @@
             }
             // 原生虚拟化页面才有「最后挂载的一条未必是真最新」的问题；旧页面保持原行为。
             if (hasVirtualizedTurns() && !atScrollBottom()) {
+                // 延迟增高也可能把副本所在页面顶离底部：撤销前记住副本是否属于最新回答，
+                // 撤销后若立即回到底部，说明离底由副本造成，标记该节点避免下一轮重建；正常上滚不标记。
+                const activeState = shieldState;
                 unshieldTurn();
+                if (activeState && activeState.turn === latest && atScrollBottom()) {
+                    cloneOffBottomTurns.add(latest);
+                }
                 if (shouldParkOldAnswers()) parkFarAnswers(assistants, latest);
                 updateUi();
                 return;

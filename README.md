@@ -28,6 +28,8 @@ ChatGPT 网页版在 2026 年 11 月改为虚拟化渲染：只挂载视口附�
 
 ## 最近更新
 
+**0.6.17** 修复部分虚拟化长对话在末尾反复跳动的问题。交互回答在拼音组字期间重复收到空状态时，脚本会复用同一订阅的空值，减少选中文字并点击“询问 ChatGPT”后继续打字的卡顿。
+
 **0.6.16：修复多轮对话之间滚动的额外卡顿**——新版页面的虚拟列表已经卸载屏幕外回合，旧的 content-visibility 层却还在给已挂载的较早回答打标记，滚动时反复重算样式。0.6.16 让原生虚拟列表里的回答不再打标记：超大交互式回答会话的滚动卡顿总量 476.5 → 298.5 ms（无脚本 344.5 ms），样式重算 244.5 → 66.5 ms。
 
 **0.6.15（随 0.6.16 一起发布）：根治交互式回答会话里的逐字卡顿**——网页每次按键都会重新发布一组「数据没变、只有函数换新」的快照，交互组件因此整条回答重渲染。脚本在 React 取快照的入口只消除这一种假变化，不替换、不遮挡输入框；拼音输入主线程耗时 −74%～−95%。
@@ -155,6 +157,8 @@ However, measurements in December 2026 show that **as soon as a conversation con
 The script is on by default and no longer waits for a conversation to reach a certain node count. Once a complete answer appears, it waits for the answer to stabilize before applying. Older answers are parked only in genuinely heavy multi-answer threads, so short chats are left mostly intact.
 
 ### What's new
+
+**0.6.17** Fixes repeated jumps at the bottom of some virtualized conversations. Reusing unchanged empty snapshots for interactive answers reduces lag during Chinese IME composition, including after selecting text and choosing Ask ChatGPT.
 
 - **0.6.16**: scrolling up and down across turns is no longer jankier than without the script. On the new virtualized UI, the old content-visibility layer kept tagging already-mounted older answers, so every scroll step re-styled whole answers. Answers inside the native virtual list are no longer tagged: scroll jank on a large interactive conversation dropped from 476.5 ms to 298.5 ms (no script: 344.5 ms), style recalculation from 244.5 ms to 66.5 ms.
 - **0.6.15** (shipped together with 0.6.16): fixes per-keystroke lag in conversations with interactive answers. The page republished a snapshot on every keystroke in which only function identities changed; the script neutralizes exactly that fake change at React's snapshot entry point, without replacing or covering the input box. Pinyin typing main-thread time −74% to −95%.
