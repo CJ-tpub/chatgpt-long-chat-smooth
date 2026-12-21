@@ -2,6 +2,28 @@
 
 每个版本先写用户能感知的效果，再写实现细节。安装用户也可以直接在 [Greasy Fork 版本历史](https://greasyfork.org/zh-CN/scripts/601032/versions) 查看每版更新说明。
 
+## 0.6.18 — 修复反复点击菜单关闭卡顿并减少虚拟化页面额外开销
+
+**效果**：反复点击左侧加号、账号头像、模型/思考强度菜单时，弹出和关闭明显更跟手；原生虚拟化长会话下的滚动与中文拼音输入叠加开销进一步下降。
+
+受管 Edge 实测（`6acc48b2`，对齐 `n=5570–5573, sh=41078`，连续开合 6 次）：
+
+| 指标 | 无脚本 | 0.6.17 | 0.6.18 |
+| --- | ---: | ---: | ---: |
+| 模型菜单关闭延迟 | 415, 308, 245, 245 ms | 224, 164, 178 ms | **58, 20, 21, 27, 19, 17 ms** |
+| 模型菜单关闭样式重算 | 204–447 ms | 154–212 ms | **8–12 ms（首次 45 ms）** |
+| 模型菜单 6 次总样式重算 | 1955 ms | 1208 ms | **241 ms** |
+| 中文 IME 主线程 Task / Script | 4792 / 4716 ms | 651 / 275 ms | **249 / 211 ms** |
+
+**原因**：ChatGPT 在 `document.body` 非末尾位置增删弹层根节点或 `data-radix-focus-guard` 时，会触发 Chromium 对整棵 `BODY` 子树的样式失效重算（5,000–17,000 个元素）；同时 `0.6.17` 在原生虚拟化页面仍保留无收益的观察器抑制与 `content-visibility` 观察器，且 `markDilSnapshots()` 会重复遍历已扫描宿主。
+
+**技术细节**：
+
+- 新增 `installPortalIsolation()`（仅真实 `chatgpt.com` 主机）：在 `document.body` 末尾维护单个固定 `display:contents` 容器 `#cgpt-lcl-portal-host`，将动态 `DIV`/`SPAN`/`ASIDE`/`SECTION` 弹层与辅助节点重定向到容器内增删，避免改变 `body.children` 兄弟索引；定位与 `z-index` 不受影响。
+- 新增 `adaptLayersToVirtualized()`：检测到 `[data-virtualized-turn]` 后自动断开 `contentObserver`、移除 `#cgpt-long-chat-lite-style` 并旁路观察器抑制，不改动持久化开关，旧版非虚拟化页面行为不变。
+- 为 `markDilSnapshots()` 增加 `dilScannedHosts` WeakSet 增量缓存，并在虚拟化页面滚动窗口期内跳过 `refreshDisplay()`。
+- 回归：快照稳定 167/167、主夹具 67/67、虚拟化 17/17、写作块 12/12、反馈 15/15、点击护栏 9/9、专注模式通过，`portalHost` 边界单测 9/9 通过；真实 Edge 多会话复核通过。
+
 ## 0.6.16 — 修复多轮对话之间滚动的额外卡顿
 
 **效果**：在一个会话里上下滚过多轮对话时，0.6.15 会比不装脚本更卡。0.6.16 消除了脚本带来的这部分，滚动回到无脚本水平，并略好于无脚本。

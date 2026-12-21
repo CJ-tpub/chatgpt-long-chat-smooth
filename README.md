@@ -28,6 +28,8 @@ ChatGPT 网页版在 2026 年 11 月改为虚拟化渲染：只挂载视口附�
 
 ## 最近更新
 
+**0.6.18** 修复反复点击菜单（左侧加号、账号头像、模型/思考强度）关闭卡顿、反应不跟手的问题，并降低虚拟化页面的滚动与输入叠加开销：将 `document.body` 上动态弹层与辅助节点重定向到末尾固定 `display:contents` 容器内增删（实测模型菜单关闭延迟 164–224 ms → 17–21 ms、样式重算 154–212 ms → 8–12 ms），在原生虚拟化页面自动旁路无收益的观察器抑制与 `content-visibility` 观察器，并为 `0.6.17` 的 `markDilSnapshots()` 增加增量缓存。
+
 **0.6.17** 修复部分虚拟化长对话在末尾反复跳动的问题。交互回答在拼音组字期间重复收到空状态时，脚本会复用同一订阅的空值，减少选中文字并点击“询问 ChatGPT”后继续打字的卡顿。
 
 **0.6.16：修复多轮对话之间滚动的额外卡顿**——新版页面的虚拟列表已经卸载屏幕外回合，旧的 content-visibility 层却还在给已挂载的较早回答打标记，滚动时反复重算样式。0.6.16 让原生虚拟列表里的回答不再打标记：超大交互式回答会话的滚动卡顿总量 476.5 → 298.5 ms（无脚本 344.5 ms），样式重算 244.5 → 66.5 ms。
@@ -105,7 +107,7 @@ ChatGPT 每次输入或点击，都会触发它自己的布局读取和样式失
 - ChatGPT 前端结构改版可能导致脚本无法识别；只有轻量显示连续初始化失败、退避重试仍未恢复时，右下角才会出现临时提示，页面保持原样。
 - 0.6.15 的拼音卡顿修复通过 React DevTools 的标准接入点工作，与 React DevTools 扩展兼容。若脚本注入晚于页面初始化（通常是刚安装、尚未刷新），本次不生效，刷新即可。
 - 跨轮滚动时仍可能有的卡顿来自 ChatGPT 自身：交互式回答移出、移回渲染窗口时，官方会销毁并重建组件、整棵重渲染（每次 150–200 ms）。绕开它需要伪造页面内部协议，脚本不做。
-- 在「底部上方挂着超大交互式回答」的会话里，按 Esc 关闭模型菜单约 300 ms，与不装脚本相同（网页弹层移除时整页重算样式）。打开菜单不受影响。
+- 0.6.18 已通过动态弹层容器隔离解决「关闭菜单时触发整页样式重算」的问题；菜单定位与层级保持与原生一致。
 
 ## 隐私
 
@@ -157,6 +159,8 @@ However, measurements in December 2026 show that **as soon as a conversation con
 The script is on by default and no longer waits for a conversation to reach a certain node count. Once a complete answer appears, it waits for the answer to stabilize before applying. Older answers are parked only in genuinely heavy multi-answer threads, so short chats are left mostly intact.
 
 ### What's new
+
+**0.6.18** Fixes sluggish menu closing and repeated open/close interactions (plus button, account menu, model/thinking effort) and trims overhead on virtualized threads: isolates dynamic body-level overlays inside a trailing `display:contents` host (cutting model-menu close latency from 164–224 ms to 17–21 ms and style recalc from 154–212 ms to 8–12 ms in managed Edge benchmarks), bypasses redundant observer damping and `content-visibility` observers on natively virtualized pages, and caches scanned DIL hosts.
 
 **0.6.17** Fixes repeated jumps at the bottom of some virtualized conversations. Reusing unchanged empty snapshots for interactive answers reduces lag during Chinese IME composition, including after selecting text and choosing Ask ChatGPT.
 
@@ -218,7 +222,7 @@ Notes:
 - A ChatGPT frontend change may make the structure unrecognized; a temporary notice appears only after repeated real initialization failures and retries, and the page is left untouched.
 - The 0.6.15 typing fix hooks in through React DevTools' standard entry point and stays compatible with the React DevTools extension. If the script is injected after the page initializes (usually right after installing, before a refresh), it is inactive until you refresh.
 - Remaining jank while scrolling across turns comes from ChatGPT itself: interactive answers are destroyed and rebuilt (150–200 ms each) when they leave and re-enter the render window. Working around it would mean faking the page's internal protocol, which the script does not do.
-- In conversations with a very large interactive answer mounted just above the bottom, closing the model menu with Esc takes about 300 ms, the same as without the script (the page restyles everything when the popover is removed). Opening menus is unaffected.
+- As of 0.6.18, full-page style recalculation when closing menus is resolved by isolating dynamic body-level overlays inside a trailing `display:contents` host, keeping menu positioning and stacking unchanged.
 
 ### Privacy
 

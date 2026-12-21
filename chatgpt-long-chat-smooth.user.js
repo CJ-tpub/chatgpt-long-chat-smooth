@@ -2,7 +2,7 @@
 // @name         ChatGPT 网页长对话交互卡顿优化
 // @name:en      ChatGPT Web Long Chat Interaction Optimizer
 // @namespace    https://github.com/CJ-tpub/chatgpt-long-chat-smooth
-// @version      0.6.17
+// @version      0.6.18
 // @description  优化 ChatGPT 网页长对话/长会话的输入、点击和滚动交互，减少卡顿，让操作更顺滑。
 // @description:en Optimize typing, clicking and scrolling interactions in long ChatGPT web conversations by reducing lag.
 // @homepageURL  https://github.com/CJ-tpub/chatgpt-long-chat-smooth
@@ -25,7 +25,7 @@
     if (topWindow && !Object.prototype.hasOwnProperty.call(window, instanceKey)) {
         // 防止重复加载时叠加多个全局观察器代理和状态集合。
         Object.defineProperty(window, instanceKey, {configurable: false, value: true});
-        const version = '0.6.17';
+        const version = '0.6.18';
         const panelId = 'cgpt-long-chat-lite-panel';
         const noticeId = 'cgpt-long-chat-lite-notice';
         const feedbackHostId = 'cgpt-long-chat-lite-feedback';
@@ -401,6 +401,113 @@
             installAttributeGuard();
         }
 
+        // 动态弹层容器隔离（2026-12 实测根因）：
+        // 新版 ChatGPT 在 document.body 直接子节点列表中非末尾处增删任意节点（如菜单 DIV.contents、
+        // Radix focus-guard、recharts 测量 span、data-theme 容器）时，Chromium 会判定整棵 body 子树失效，
+        // 触发 5,000–17,000 个元素全量重算样式（实测 6acc48b2 n=16957：原位 remove 742.5ms / insert 761.9ms）。
+        // 把这类动态 overlay 重定向到 body 末尾单个固定的 display:contents 容器内增删，
+        // 不改变 body.children 结构与兄弟索引，不生成盒模型/层叠上下文（fixed 与 z-index 完全一致），
+        // 同操作降至 remove 0.5–0.7ms / insert 5.2–7.1ms。
+        const portalHostId = 'cgpt-lcl-portal-host';
+        const isRealChatGptHost = location.hostname === 'chatgpt.com' || location.hostname.endsWith('.chatgpt.com');
+        const NativeAppendChild = Node.prototype.appendChild;
+        const NativeInsertBefore = Node.prototype.insertBefore;
+        const NativeRemoveChild = Node.prototype.removeChild;
+        const NativeReplaceChild = Node.prototype.replaceChild;
+        const NativeElementAppend = Element.prototype.append;
+        /** @type {HTMLDivElement | null} */
+        let portalHost = null;
+        let portalGuardInstalled = false;
+
+        /** @returns {HTMLDivElement | null} */
+        const ensurePortalHost = () => {
+            const body = document.body;
+            if (!body) return null;
+            if (!portalHost) {
+                portalHost = document.createElement('div');
+                portalHost.id = portalHostId;
+                portalHost.setAttribute('data-lcl-portal-host', '1');
+                portalHost.style.cssText = 'display:contents !important;';
+            }
+            if (portalHost.parentNode !== body) {
+                NativeAppendChild.call(body, portalHost);
+            }
+            return portalHost;
+        };
+
+        /** @param {any} node @returns {boolean} */
+        const shouldRedirectToPortal = (node) => {
+            if (!(node instanceof Element)) return false;
+            if (node === portalHost) return false;
+            const tag = node.tagName;
+            if (tag !== 'DIV' && tag !== 'SPAN' && tag !== 'ASIDE' && tag !== 'SECTION') return false;
+            // 若节点已经是 body 的既有直系子元素且不在 portalHost 中，不主动迁移以免打乱页面状态。
+            if (node.parentNode === document.body) return false;
+            const id = node.id;
+            if (id) {
+                if (id === panelId || id === noticeId || id === feedbackHostId || id === portalHostId) return false;
+                if (!/^(radix-|recharts_|headlessui-|floating-)/.test(id)) return false;
+            }
+            // 绝不拦截包含主应用或消息列表的容器。
+            if (node.firstElementChild && (node.querySelector('#root, main, [data-virtualized-turn]'))) return false;
+            return true;
+        };
+
+        const installPortalIsolation = () => {
+            if (portalGuardInstalled || !isRealChatGptHost) return;
+            portalGuardInstalled = true;
+            /** @this {Node} @param {Node} child */
+            Node.prototype.appendChild = function (child) {
+                if (totalEnabled && this === document.body && shouldRedirectToPortal(child)) {
+                    const host = ensurePortalHost();
+                    if (host) return /** @type {any} */ (NativeAppendChild.call(host, child));
+                }
+                return /** @type {any} */ (NativeAppendChild.call(this, child));
+            };
+            /** @this {Node} @param {Node} child @param {Node | null} ref */
+            Node.prototype.insertBefore = function (child, ref) {
+                if (totalEnabled && this === document.body) {
+                    if (portalHost && ref && ref.parentNode === portalHost) {
+                        return /** @type {any} */ (NativeInsertBefore.call(portalHost, child, ref));
+                    }
+                    if (shouldRedirectToPortal(child) && (!ref || ref.parentNode === document.body)) {
+                        const host = ensurePortalHost();
+                        if (host) return /** @type {any} */ (NativeAppendChild.call(host, child));
+                    }
+                }
+                return /** @type {any} */ (NativeInsertBefore.call(this, child, ref));
+            };
+            /** @this {Node} @param {Node} child */
+            Node.prototype.removeChild = function (child) {
+                if (this === document.body && portalHost && child && child.parentNode === portalHost) {
+                    return /** @type {any} */ (NativeRemoveChild.call(portalHost, child));
+                }
+                return /** @type {any} */ (NativeRemoveChild.call(this, child));
+            };
+            /** @this {Node} @param {Node} next @param {Node} old */
+            Node.prototype.replaceChild = function (next, old) {
+                if (this === document.body && portalHost && old && old.parentNode === portalHost) {
+                    return /** @type {any} */ (NativeReplaceChild.call(portalHost, next, old));
+                }
+                return /** @type {any} */ (NativeReplaceChild.call(this, next, old));
+            };
+            if (typeof NativeElementAppend === 'function') {
+                /** @this {Element} @param {(Node | string)[]} nodes */
+                Element.prototype.append = function (...nodes) {
+                    if (totalEnabled && this === document.body && nodes.length === 1 && shouldRedirectToPortal(nodes[0])) {
+                        const host = ensurePortalHost();
+                        if (host) {
+                            NativeElementAppend.call(host, nodes[0]);
+                            return;
+                        }
+                    }
+                    return NativeElementAppend.apply(this, nodes);
+                };
+            }
+        };
+
+        installPortalIsolation();
+
         // L0：外部存储快照稳定。
         // 实测根因（2026-12，含交互组件的长会话）：输入框每次按键都会重新发布一组「函数集合」快照
         // （如 {prefill_composer, navigate_to_feature, ...}），数据不变、只是函数换成了新闭包；
@@ -411,16 +518,22 @@
         // 只标记交互回答本身的空快照订阅。其他组件可能用空对象的身份传递状态。
         /** @type {WeakMap<Function, object>} */
         const dilEmptySnapshots = new WeakMap();
+        // 缓存已扫描并确认完成标记的 DIL 宿主节点，避免每次 refreshDisplay 都重复遍历 fiber 链。
+        /** @type {WeakSet<Element>} */
+        const dilScannedHosts = new WeakSet();
         const markDilSnapshots = () => {
             try {
                 for (const host of document.querySelectorAll('main [data-dil-source-message-id] > div')) {
+                    if (dilScannedHosts.has(host)) continue;
                     const key = Object.keys(host).find(name => name.startsWith('__reactFiber$'));
                     if (!key) continue;
                     // 只读宿主到回答组件的祖先链，不遍历整个 React 树。
                     let fiber = /** @type {Record<string, any>} */ (/** @type {unknown} */ (host))[key];
+                    let found = false;
                     for (; fiber; fiber = fiber.return) {
                         const props = fiber.memoizedProps;
                         if (!props?.dilComponents || !props.assistantMessageId || !props.turn) continue;
+                        found = true;
                         for (let hook = fiber.memoizedState; hook; hook = hook.next) {
                             const queue = hook.queue;
                             const value = queue?.value;
@@ -431,6 +544,7 @@
                         }
                         break;
                     }
+                    if (found) dilScannedHosts.add(host);
                 }
             } catch {
                 // 网页内部结构变化时，保留原有输入和显示逻辑。
@@ -884,11 +998,34 @@
 
         // 原生虚拟化容器：旧属性 data-virtualized-turn-content 已不再出现，新版页面每个回合包在 data-virtualized-turn 里。
         const nativeVirtualizedSelector = '[data-virtualized-turn-content], [data-virtualized-turn]';
+        let virtualizedAdapted = false;
+
+        // 2026-11 起新版 ChatGPT 使用原生虚拟化列表，离屏回合已被网页卸载。
+        // 实测（2026-12，6acc48b2 / 6b1d13fc）：L1 观察器抑制（100ms 延迟合并 body/main 观察器）和
+        // L2 常驻 body 观察器 + renderStyle 在虚拟化页面已无收益，反而加重菜单开合与滚动延迟。
+        // 检测到原生虚拟化容器后自动在运行期旁路 L1 并停用 L2；不改动持久化开关，旧版非虚拟化页面保持不变。
+        const adaptLayersToVirtualized = () => {
+            if (virtualizedAdapted || !hasVirtualizedTurns()) return;
+            virtualizedAdapted = true;
+            if (contentVisibilityEnabled || contentObserver || document.getElementById('cgpt-long-chat-lite-style')) {
+                contentObserver?.disconnect();
+                contentObserver = null;
+                window.clearTimeout(syncTimer);
+                syncTimer = 0;
+                removeMarkers();
+                renderStyle.remove();
+                contentVisibilityEnabled = false;
+            }
+            if (damperInstalled || attributeGuardInstalled || observerStates.size) {
+                setDamper(false, false);
+            }
+        };
 
         // 批量读取新容器的高度，再统一写样式，避免交错读写引起反复排版。
         const synchronize = () => {
+            adaptLayersToVirtualized();
             syncTimer = 0;
-            if (!totalEnabled || !layers.contentVisibility) return;
+            if (virtualizedAdapted || !totalEnabled || !layers.contentVisibility) return;
             const messages = findTurns();
             messageCount = messages.length;
             const historical = new Set(messages.slice(0, -recentCount));
@@ -2080,6 +2217,9 @@
         const refreshDisplay = () => {
             if (!displayEnabled || !totalEnabled || !layers.display) return;
             if (performance.now() < displayPausedUntil) return;
+            adaptLayersToVirtualized();
+            // 虚拟化页面滚动期间跳过刷新，避免在滚动帧内扫描消息树或遍历 DIL fiber 链。
+            if (hasVirtualizedTurns() && performance.now() < displayScrollingUntil) return;
             displayCounters.refresh += 1;
             if (layers.snapshot) markDilSnapshots();
             repairDisplay();
@@ -2296,6 +2436,7 @@
 
         // 统一处理启动和生命周期恢复，避免多个定时器各自判断并重复克隆回答。
         const checkDisplayActivation = () => {
+            adaptLayersToVirtualized();
             if (displayEnabled || !totalEnabled || !layers.display || testDisplayDisabled) return;
             if (performance.now() < displayNextAttemptAt) return;
             const assistants = getAssistantTurns();
@@ -3001,6 +3142,7 @@
                 setContentVisibility(layers.contentVisibility, false);
             }
             setDamper(layers.damper, false);
+            adaptLayersToVirtualized();
             // 默认启用：不再要求长对话规模；等最新回答稳定后自动建立静态副本。
             if (!displayActivationTimer) {
                 displayActivationTimer = window.setInterval(checkDisplayActivation, 1500);
