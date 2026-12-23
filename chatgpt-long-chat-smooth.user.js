@@ -2,7 +2,7 @@
 // @name         ChatGPT 网页长对话交互卡顿优化
 // @name:en      ChatGPT Web Long Chat Interaction Optimizer
 // @namespace    https://github.com/CJ-tpub/chatgpt-long-chat-smooth
-// @version      0.6.18
+// @version      0.6.19
 // @description  优化 ChatGPT 网页长对话/长会话的输入、点击和滚动交互，减少卡顿，让操作更顺滑。
 // @description:en Optimize typing, clicking and scrolling interactions in long ChatGPT web conversations by reducing lag.
 // @homepageURL  https://github.com/CJ-tpub/chatgpt-long-chat-smooth
@@ -25,10 +25,13 @@
     if (topWindow && !Object.prototype.hasOwnProperty.call(window, instanceKey)) {
         // 防止重复加载时叠加多个全局观察器代理和状态集合。
         Object.defineProperty(window, instanceKey, {configurable: false, value: true});
-        const version = '0.6.18';
+        const version = '0.6.19';
         const panelId = 'cgpt-long-chat-lite-panel';
         const noticeId = 'cgpt-long-chat-lite-notice';
         const feedbackHostId = 'cgpt-long-chat-lite-feedback';
+        const portalHostId = 'cgpt-lcl-portal-host';
+        const peShieldId = 'cgpt-lcl-pe-shield';
+        const hoistedSvgStyleId = 'cgpt-lcl-hoisted-svg-styles';
         const feedbackStorageKey = 'cgpt-lcl:v1:feedback';
         const feedbackLinks = {
             greasyfork: 'https://greasyfork.org/zh-CN/scripts/601032/feedback',
@@ -74,27 +77,162 @@
         const NativeResizeObserver = window.ResizeObserver;
         const NativeSetAttribute = Element.prototype.setAttribute;
         const NativeSetAttributeNS = Element.prototype.setAttributeNS;
+        const NativeRemoveAttribute = Element.prototype.removeAttribute;
+        const NativeGetAttribute = Element.prototype.getAttribute;
+        const NativeHasAttribute = Element.prototype.hasAttribute;
         /** @type {Set<any>} */
         const observerStates = new Set();
         let damperInstalled = false;
         let attributeGuardInstalled = false;
         let attributeWritesSkipped = 0;
+        let bodyModalLockInstalled = false;
+        let bodyPeLocked = false;
+        let virtualBodyPe = '';
+        /** @type {string | null} */
+        let virtualBodyScrollLock = null;
+        let scrollLockListenersAttached = false;
+        /** @type {() => void} */
+        let syncScrollLockListeners = () => {};
+        /** @type {() => void} */
+        let syncModalPeShield = () => {};
+        /** @param {string | null} nextValue */
+        const setVirtualBodyScrollLock = (nextValue) => {
+            virtualBodyScrollLock = nextValue;
+            syncScrollLockListeners();
+        };
+        // 虚拟化普通 DIV 的 hidden="" 属性写入（2026-12 实测根因）：
+        // ChatGPT 全站样式表含 :has(...:not([hidden] *)) 选择器，每次点输入框「+」切换一个空 <div hidden>
+        // 都会迫使 Blink 扫描 3,500+ 节点重算样式（~130–210ms）。对不命中有语义 :not([hidden]) 规则的
+        // 已连接普通 DIV 改用 inline display:none !important 并同步 get/hasAttribute 与 el.hidden，
+        // 视觉和脚本读值完全等价，避免整树 :has() 失效扫描。
+        /** @type {WeakMap<HTMLElement, {display: string, priority: string, hadStyle: boolean}>} */
+        const virtualHiddenMap = new WeakMap();
+        /** @type {Set<HTMLElement>} */
+        const virtualHiddenSet = new Set();
+
+        /** @param {Element} element @param {string} value @returns {element is HTMLDivElement} */
+        const canVirtualizeHidden = (element, value) => {
+            if (!bodyModalLockInstalled || !totalEnabled || value !== '') return false;
+            if (!(element instanceof HTMLDivElement) || !element.isConnected) return false;
+            const id = element.id;
+            if (id && (id === panelId || id === noticeId || id === feedbackHostId || id === portalHostId || id === peShieldId)) {
+                return false;
+            }
+            // 放行样式表中确实依赖 :not([hidden]) / :not([hidden] *) 语义的容器与子树。
+            if (element.closest('.lJOwIEGP, [data-composer-trailing-controls]')) return false;
+            if (element.firstElementChild !== null
+                && element.querySelector('[data-dashboard-table-expanded], [data-composer-navigation-target="reasoning"]')) {
+                return false;
+            }
+            return true;
+        };
+
+        /** @param {HTMLDivElement} element */
+        const applyVirtualHidden = (element) => {
+            if (virtualHiddenMap.has(element)) return;
+            if (virtualHiddenSet.size >= 8) {
+                for (const item of virtualHiddenSet) {
+                    if (!item.isConnected) {
+                        virtualHiddenSet.delete(item);
+                        virtualHiddenMap.delete(item);
+                    }
+                }
+            }
+            const hadStyle = NativeHasAttribute.call(element, 'style');
+            virtualHiddenMap.set(element, {
+                display: element.style.getPropertyValue('display'),
+                priority: element.style.getPropertyPriority('display'),
+                hadStyle
+            });
+            virtualHiddenSet.add(element);
+            element.style.setProperty('display', 'none', 'important');
+        };
+
+        /** @param {HTMLElement} element @param {boolean} restoreNativeHidden */
+        const releaseVirtualHidden = (element, restoreNativeHidden) => {
+            const prev = virtualHiddenMap.get(element);
+            if (!prev) return false;
+            virtualHiddenMap.delete(element);
+            virtualHiddenSet.delete(element);
+            if (prev.display) element.style.setProperty('display', prev.display, prev.priority);
+            else {
+                element.style.removeProperty('display');
+                if (!prev.hadStyle && NativeGetAttribute.call(element, 'style') === '') {
+                    NativeRemoveAttribute.call(element, 'style');
+                }
+            }
+            if (restoreNativeHidden && element.isConnected) NativeSetAttribute.call(element, 'hidden', '');
+            return true;
+        };
+
+        const restoreAllVirtualHidden = () => {
+            if (!virtualHiddenSet.size) return;
+            for (const element of Array.from(virtualHiddenSet)) {
+                releaseVirtualHidden(element, true);
+            }
+        };
+
+        // 清理并屏蔽 ChatGPT 实验性阅读锚点属性（2026-12 实测根因）：
+        // 网页在某轮中间滚动或点击「三个点」时反复增删 data-thread-reading-passage / data-thread-reading，
+        // 触发 .l_FOQD8M:has([data-thread-reading-passage])::after（1px 不可见占位伪元素）引发 305–422ms 全树重算。
+        // 屏蔽后回退浏览器原生 overflow-anchor，零可见功能损失，某轮中间滚动卡顿由 ~1000ms 降至接近 0ms。
+        /** @param {string} name @returns {boolean} */
+        const isThreadReadingAttr = (name) => name === 'data-thread-reading-passage'
+            || name === 'data-thread-reading'
+            || name === 'data-thread-native-reading-passage';
+
+        const stripExistingThreadReadingAttrs = () => {
+            if (!totalEnabled) return;
+            for (const el of document.querySelectorAll('[data-thread-native-reading-passage], [data-thread-reading-passage], [data-thread-reading]')) {
+                NativeRemoveAttribute.call(el, 'data-thread-native-reading-passage');
+                NativeRemoveAttribute.call(el, 'data-thread-reading-passage');
+                NativeRemoveAttribute.call(el, 'data-thread-reading');
+            }
+        };
+
+        // 统一属性写入入口：按属性名 O(1) 快速短路，避免常规写入读取 document.body。
+        /** @this {Element} @param {string} name @param {string} value */
+        const unifiedSetAttribute = function (name, value) {
+            if (name === 'hidden') {
+                if (bodyModalLockInstalled && totalEnabled) {
+                    const strValue = String(value);
+                    if (strValue === '') {
+                        if (virtualHiddenSet.size > 0 && virtualHiddenMap.has(/** @type {HTMLElement} */ (this))) return;
+                        if (NativeHasAttribute.call(this, name) && NativeGetAttribute.call(this, name) === '') return;
+                        if (canVirtualizeHidden(this, strValue)) {
+                            applyVirtualHidden(this);
+                            return;
+                        }
+                    } else if (virtualHiddenSet.size > 0 && virtualHiddenMap.has(/** @type {HTMLElement} */ (this))) {
+                        releaseVirtualHidden(/** @type {HTMLElement} */ (this), false);
+                    }
+                }
+            } else if (name === 'data-scroll-locked') {
+                if (bodyModalLockInstalled && totalEnabled && this === document.body) {
+                    setVirtualBodyScrollLock(String(value));
+                    return;
+                }
+            } else if (name === 'data-dil-message-id') {
+                // 原生虚拟化页面停用 L1 观察器延迟合并后，仍保留同值属性跳过守卫。
+                if ((attributeGuardInstalled || (bodyModalLockInstalled && totalEnabled))
+                    && NativeGetAttribute.call(this, name) === String(value)) {
+                    attributeWritesSkipped += 1;
+                    return;
+                }
+            } else if (bodyModalLockInstalled && totalEnabled && isThreadReadingAttr(name)) {
+                return;
+            }
+            return NativeSetAttribute.call(this, name, value);
+        };
 
         // 只拦截已知会被页面重复写成同值的热属性；同值写入没有语义变化，却会触发整棵子树重算。
         function installAttributeGuard() {
             if (attributeGuardInstalled) return;
             attributeGuardInstalled = true;
-            /** @this {Element} @param {string} name @param {string} value */
-            Element.prototype.setAttribute = function (name, value) {
-                if (name === 'data-dil-message-id' && this.getAttribute(name) === String(value)) {
-                    attributeWritesSkipped += 1;
-                    return;
-                }
-                return NativeSetAttribute.call(this, name, value);
-            };
+            Element.prototype.setAttribute = unifiedSetAttribute;
             /** @this {Element} @param {string | null} namespace @param {string} name @param {string} value */
             Element.prototype.setAttributeNS = function (namespace, name, value) {
-                if (name === 'data-dil-message-id' && this.getAttribute(name) === String(value)) {
+                if (name === 'data-dil-message-id' && NativeGetAttribute.call(this, name) === String(value)) {
                     attributeWritesSkipped += 1;
                     return;
                 }
@@ -104,7 +242,8 @@
 
         function restoreAttributeGuard() {
             if (!attributeGuardInstalled) return;
-            Element.prototype.setAttribute = NativeSetAttribute;
+            // 若已安装模态锁隔离，保留统一的 setAttribute 入口，避免冲掉 body[data-scroll-locked] 虚拟化。
+            if (!bodyModalLockInstalled) Element.prototype.setAttribute = NativeSetAttribute;
             Element.prototype.setAttributeNS = NativeSetAttributeNS;
             attributeGuardInstalled = false;
         }
@@ -408,16 +547,83 @@
         // 把这类动态 overlay 重定向到 body 末尾单个固定的 display:contents 容器内增删，
         // 不改变 body.children 结构与兄弟索引，不生成盒模型/层叠上下文（fixed 与 z-index 完全一致），
         // 同操作降至 remove 0.5–0.7ms / insert 5.2–7.1ms。
-        const portalHostId = 'cgpt-lcl-portal-host';
         const isRealChatGptHost = location.hostname === 'chatgpt.com' || location.hostname.endsWith('.chatgpt.com');
         const NativeAppendChild = Node.prototype.appendChild;
         const NativeInsertBefore = Node.prototype.insertBefore;
         const NativeRemoveChild = Node.prototype.removeChild;
         const NativeReplaceChild = Node.prototype.replaceChild;
         const NativeElementAppend = Element.prototype.append;
+        const NativeInsertAdjacentElement = Element.prototype.insertAdjacentElement;
         /** @type {HTMLDivElement | null} */
         let portalHost = null;
+        /** @type {HTMLDivElement | null} */
+        let peShield = null;
         let portalGuardInstalled = false;
+        /** @type {HTMLStyleElement | null} */
+        let hoistedSvgStyleEl = null;
+        /** @type {Set<string>} */
+        const hoistedSvgCssTexts = new Set();
+
+        /** @returns {HTMLStyleElement | null} */
+        const ensureHoistedSvgStyleEl = () => {
+            const head = document.head || document.documentElement;
+            if (!head) return null;
+            if (!hoistedSvgStyleEl) {
+                hoistedSvgStyleEl = document.createElement('style');
+                hoistedSvgStyleEl.id = hoistedSvgStyleId;
+            }
+            if (!hoistedSvgStyleEl.isConnected) {
+                NativeAppendChild.call(head, hoistedSvgStyleEl);
+            }
+            return hoistedSvgStyleEl;
+        };
+
+        // 弹层内嵌 SVG <style> 提升（2026-12 实测根因）：
+        // 输入框「+」菜单内含 8 个经 dangerouslySetInnerHTML 渲染的 <svg data-icon-p3>，
+        // 各自携带内联 <style>（非 React fiber 节点），每次开合都会让 document.styleSheets 增删 8 张表
+        // 并触发 StyleSheetCollection 重建。在子树插入弹层容器前将其 CSS 去重提升至 <head> 常驻表并移除瞬态节点，
+        // 样式作用域完全等价（原 SVG <style> 本就是全局生效），且实现零样式表震荡。
+        /** @param {Node} node */
+        const hoistPortalSvgStyles = (node) => {
+            if (!(node instanceof Element) || !node.firstElementChild) return;
+            const list = node.getElementsByTagNameNS('http://www.w3.org/2000/svg', 'style');
+            if (!list.length) return;
+            for (let i = list.length - 1; i >= 0; i -= 1) {
+                const styleNode = list[i];
+                const parentSvg = styleNode.parentElement;
+                if (!parentSvg || !parentSvg.hasAttribute('data-icon-p3')) continue;
+                // 仅剥离纯 dangerouslySetInnerHTML 注入的内联 <style>，绝不触碰 React 管理的 fiber 节点。
+                let hasReactKey = false;
+                for (const key of Object.keys(styleNode)) {
+                    if (key.startsWith('__react')) {
+                        hasReactKey = true;
+                        break;
+                    }
+                }
+                if (hasReactKey) continue;
+                const css = (styleNode.textContent || '').trim();
+                if (css && !hoistedSvgCssTexts.has(css)) {
+                    const holder = ensureHoistedSvgStyleEl();
+                    if (!holder) continue;
+                    hoistedSvgCssTexts.add(css);
+                    NativeAppendChild.call(holder, document.createTextNode(css + '\n'));
+                }
+                if (styleNode.parentNode) NativeRemoveChild.call(styleNode.parentNode, styleNode);
+            }
+        };
+
+        /** @param {Node} target @returns {boolean} */
+        const isNearPortalHost = (target) => {
+            if (!portalHost) return false;
+            if (target === portalHost) return true;
+            const p1 = target.parentNode;
+            if (p1 === portalHost) return true;
+            if (!p1) return false;
+            const p2 = p1.parentNode;
+            if (p2 === portalHost) return true;
+            if (!p2) return false;
+            return p2.parentNode === portalHost;
+        };
 
         /** @returns {HTMLDivElement | null} */
         const ensurePortalHost = () => {
@@ -438,14 +644,14 @@
         /** @param {any} node @returns {boolean} */
         const shouldRedirectToPortal = (node) => {
             if (!(node instanceof Element)) return false;
-            if (node === portalHost) return false;
+            if (node === portalHost || node === peShield) return false;
             const tag = node.tagName;
             if (tag !== 'DIV' && tag !== 'SPAN' && tag !== 'ASIDE' && tag !== 'SECTION') return false;
             // 若节点已经是 body 的既有直系子元素且不在 portalHost 中，不主动迁移以免打乱页面状态。
             if (node.parentNode === document.body) return false;
             const id = node.id;
             if (id) {
-                if (id === panelId || id === noticeId || id === feedbackHostId || id === portalHostId) return false;
+                if (id === panelId || id === noticeId || id === feedbackHostId || id === portalHostId || id === peShieldId) return false;
                 if (!/^(radix-|recharts_|headlessui-|floating-)/.test(id)) return false;
             }
             // 绝不拦截包含主应用或消息列表的容器。
@@ -458,21 +664,36 @@
             portalGuardInstalled = true;
             /** @this {Node} @param {Node} child */
             Node.prototype.appendChild = function (child) {
-                if (totalEnabled && this === document.body && shouldRedirectToPortal(child)) {
-                    const host = ensurePortalHost();
-                    if (host) return /** @type {any} */ (NativeAppendChild.call(host, child));
+                if (totalEnabled) {
+                    if (this === document.body && shouldRedirectToPortal(child)) {
+                        const host = ensurePortalHost();
+                        if (host) {
+                            hoistPortalSvgStyles(child);
+                            return /** @type {any} */ (NativeAppendChild.call(host, child));
+                        }
+                    } else if (portalHost && child instanceof Element && child.firstElementChild && isNearPortalHost(this)) {
+                        hoistPortalSvgStyles(child);
+                    }
                 }
                 return /** @type {any} */ (NativeAppendChild.call(this, child));
             };
             /** @this {Node} @param {Node} child @param {Node | null} ref */
             Node.prototype.insertBefore = function (child, ref) {
-                if (totalEnabled && this === document.body) {
-                    if (portalHost && ref && ref.parentNode === portalHost) {
-                        return /** @type {any} */ (NativeInsertBefore.call(portalHost, child, ref));
-                    }
-                    if (shouldRedirectToPortal(child) && (!ref || ref.parentNode === document.body)) {
-                        const host = ensurePortalHost();
-                        if (host) return /** @type {any} */ (NativeAppendChild.call(host, child));
+                if (totalEnabled) {
+                    if (this === document.body) {
+                        if (portalHost && ref && ref.parentNode === portalHost) {
+                            hoistPortalSvgStyles(child);
+                            return /** @type {any} */ (NativeInsertBefore.call(portalHost, child, ref));
+                        }
+                        if (shouldRedirectToPortal(child) && (!ref || ref.parentNode === document.body)) {
+                            const host = ensurePortalHost();
+                            if (host) {
+                                hoistPortalSvgStyles(child);
+                                return /** @type {any} */ (NativeAppendChild.call(host, child));
+                            }
+                        }
+                    } else if (portalHost && child instanceof Element && child.firstElementChild && isNearPortalHost(this)) {
+                        hoistPortalSvgStyles(child);
                     }
                 }
                 return /** @type {any} */ (NativeInsertBefore.call(this, child, ref));
@@ -487,18 +708,43 @@
             /** @this {Node} @param {Node} next @param {Node} old */
             Node.prototype.replaceChild = function (next, old) {
                 if (this === document.body && portalHost && old && old.parentNode === portalHost) {
+                    if (totalEnabled) hoistPortalSvgStyles(next);
                     return /** @type {any} */ (NativeReplaceChild.call(portalHost, next, old));
                 }
                 return /** @type {any} */ (NativeReplaceChild.call(this, next, old));
             };
+            if (typeof NativeInsertAdjacentElement === 'function') {
+                /** @this {Element} @param {InsertPosition} pos @param {Element} el */
+                Element.prototype.insertAdjacentElement = function (pos, el) {
+                    if (totalEnabled) {
+                        if (this === document.body && pos === 'beforeend' && shouldRedirectToPortal(el)) {
+                            const host = ensurePortalHost();
+                            if (host) {
+                                hoistPortalSvgStyles(el);
+                                return NativeInsertAdjacentElement.call(host, pos, el);
+                            }
+                        } else if (portalHost && el instanceof Element && el.firstElementChild && isNearPortalHost(this)) {
+                            hoistPortalSvgStyles(el);
+                        }
+                    }
+                    return NativeInsertAdjacentElement.call(this, pos, el);
+                };
+            }
             if (typeof NativeElementAppend === 'function') {
                 /** @this {Element} @param {(Node | string)[]} nodes */
                 Element.prototype.append = function (...nodes) {
-                    if (totalEnabled && this === document.body && nodes.length === 1 && shouldRedirectToPortal(nodes[0])) {
-                        const host = ensurePortalHost();
-                        if (host) {
-                            NativeElementAppend.call(host, nodes[0]);
-                            return;
+                    if (totalEnabled) {
+                        if (this === document.body && nodes.length === 1 && shouldRedirectToPortal(nodes[0])) {
+                            const host = ensurePortalHost();
+                            if (host) {
+                                hoistPortalSvgStyles(/** @type {Node} */ (nodes[0]));
+                                NativeElementAppend.call(host, nodes[0]);
+                                return;
+                            }
+                        } else if (portalHost && isNearPortalHost(this)) {
+                            for (const item of nodes) {
+                                if (item instanceof Element && item.firstElementChild) hoistPortalSvgStyles(item);
+                            }
                         }
                     }
                     return NativeElementAppend.apply(this, nodes);
@@ -506,7 +752,455 @@
             }
         };
 
+        // 模态弹层锁隔离（2026-12 实测根因）：
+        // 左侧加号等 Radix 模态弹层在开合时会同时触发两个互为 OR 的全树重算源：
+        // 1) document.body.style.pointerEvents = 'none' / ''（可继承属性，触发 1.7 万节点全量样式重算）
+        // 2) document.body[data-scroll-locked] 增删（配合 react-remove-scroll 动态样式表）
+        // 仅拦其一仍会卡 640–765ms（6acc48b2 n=16837）；两者一并虚拟化后降至 152–191ms，6adebbcb 降至 46–76ms。
+        // 外点击关闭与背景滚轮锁定改由 portalHost 内单个透明 fixed 护盾层原生承担，零误触、零重算。
+        const installBodyModalLockIsolation = () => {
+            if (bodyModalLockInstalled || !isRealChatGptHost || !document.body) return;
+            const styleDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'style');
+            if (!styleDesc?.get) return;
+            bodyModalLockInstalled = true;
+            const rawStyle = styleDesc.get.call(document.body);
+            const modalContentSelector = '[role="menu"], [role="dialog"], [role="alertdialog"], [role="listbox"], [data-radix-popper-content-wrapper], [data-radix-menu-content], [data-slot="popover-content"]';
+            const hasVisibleModal = () => {
+                for (const el of document.querySelectorAll(modalContentSelector)) {
+                    if (el.classList.contains('app-shell-left-panel')) continue;
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0 && getComputedStyle(el).pointerEvents !== 'none') return true;
+                }
+                return false;
+            };
+            const ensurePeShield = () => {
+                const host = ensurePortalHost();
+                if (!host) return null;
+                if (!peShield) {
+                    peShield = document.createElement('div');
+                    peShield.id = peShieldId;
+                    peShield.setAttribute('aria-hidden', 'true');
+                    peShield.style.cssText = 'position:fixed;inset:0;z-index:49;background:transparent;pointer-events:auto;display:none;';
+                    const stopScroll = (/** @type {Event} */ event) => {
+                        if (virtualBodyScrollLock !== null || bodyPeLocked) event.preventDefault();
+                    };
+                    peShield.addEventListener('wheel', stopScroll, {passive: false});
+                    peShield.addEventListener('touchmove', stopScroll, {passive: false});
+                    // 兜底释放：若异常导致无可见弹层但仍残留锁状态，点击护盾时自动解锁，避免界面失灵。
+                    peShield.addEventListener('click', () => {
+                        window.setTimeout(() => {
+                            if (bodyPeLocked && !hasVisibleModal()) {
+                                bodyPeLocked = false;
+                                virtualBodyPe = '';
+                                setVirtualBodyScrollLock(null);
+                                syncPeShield();
+                            }
+                        }, 60);
+                    });
+                }
+                if (peShield.parentNode !== host) NativeAppendChild.call(host, peShield);
+                return peShield;
+            };
+            let peShieldAlignRaf = 0;
+            const syncPeShield = () => {
+                const active = totalEnabled && bodyPeLocked;
+                if (!active) {
+                    if (peShieldAlignRaf) {
+                        window.cancelAnimationFrame(peShieldAlignRaf);
+                        peShieldAlignRaf = 0;
+                    }
+                    if (peShield) peShield.style.display = 'none';
+                    return;
+                }
+                const shield = ensurePeShield();
+                if (!shield) return;
+                if (shield.style.zIndex !== '49') shield.style.zIndex = '49';
+                shield.style.display = 'block';
+                // 放到下一帧对齐到可见模态层正下方，避免在点击事件微任务内触发同步强制回流。
+                if (peShieldAlignRaf) window.cancelAnimationFrame(peShieldAlignRaf);
+                peShieldAlignRaf = window.requestAnimationFrame(() => {
+                    peShieldAlignRaf = 0;
+                    if (!totalEnabled || !bodyPeLocked || !peShield) return;
+                    let minZ = 50;
+                    for (const el of document.querySelectorAll(modalContentSelector)) {
+                        if (el.classList.contains('app-shell-left-panel')) continue;
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) continue;
+                        const cs = getComputedStyle(el);
+                        if (cs.pointerEvents === 'none') continue;
+                        const z = parseInt(cs.zIndex, 10);
+                        if (Number.isFinite(z) && z > 0 && z < minZ) minZ = z;
+                    }
+                    const nextZ = String(Math.max(1, minZ - 1));
+                    if (peShield.style.zIndex !== nextZ) peShield.style.zIndex = nextZ;
+                });
+            };
+            syncModalPeShield = syncPeShield;
+            const isInsideModal = (/** @type {EventTarget | null} */ target) => target instanceof Element && Boolean(target.closest(modalContentSelector));
+            const onLockedScroll = (/** @type {Event} */ event) => {
+                if (!totalEnabled || virtualBodyScrollLock === null || isInsideModal(event.target)) return;
+                event.preventDefault();
+            };
+            const scrollLockListenerOptions = {capture: true, passive: false};
+            // 按需挂卸非 passive 滚轮/触摸捕获监听：仅在模态锁生效期间挂载，避免无弹窗时阻塞合成器线程快速滚动。
+            syncScrollLockListeners = () => {
+                const shouldAttach = bodyModalLockInstalled && totalEnabled && virtualBodyScrollLock !== null;
+                if (shouldAttach && !scrollLockListenersAttached) {
+                    window.addEventListener('wheel', onLockedScroll, scrollLockListenerOptions);
+                    window.addEventListener('touchmove', onLockedScroll, scrollLockListenerOptions);
+                    scrollLockListenersAttached = true;
+                } else if (!shouldAttach && scrollLockListenersAttached) {
+                    window.removeEventListener('wheel', onLockedScroll, scrollLockListenerOptions);
+                    window.removeEventListener('touchmove', onLockedScroll, scrollLockListenerOptions);
+                    scrollLockListenersAttached = false;
+                }
+            };
+
+            /** @param {any} value */
+            const handleBodyPeWrite = (value) => {
+                if (!totalEnabled) return false;
+                const norm = String(value ?? '').trim();
+                if (norm === 'none') {
+                    virtualBodyPe = 'none';
+                    bodyPeLocked = true;
+                    syncPeShield();
+                    return true;
+                }
+                if (bodyPeLocked && (norm === '' || norm === 'auto')) {
+                    virtualBodyPe = norm;
+                    bodyPeLocked = false;
+                    syncPeShield();
+                    return true;
+                }
+                return false;
+            };
+
+            const proxied = new Proxy(rawStyle, {
+                get(target, prop) {
+                    if (prop === 'pointerEvents' && bodyPeLocked) return virtualBodyPe;
+                    if (prop === 'getPropertyValue') {
+                        return (/** @type {string} */ name) => {
+                            if (bodyPeLocked && String(name).toLowerCase() === 'pointer-events') return virtualBodyPe;
+                            return target.getPropertyValue(name);
+                        };
+                    }
+                    if (prop === 'setProperty') {
+                        return (/** @type {string} */ name, /** @type {string | null} */ value, /** @type {string | undefined} */ priority) => {
+                            if (String(name).toLowerCase() === 'pointer-events' && handleBodyPeWrite(value)) return;
+                            return target.setProperty(name, value, priority);
+                        };
+                    }
+                    if (prop === 'removeProperty') {
+                        return (/** @type {string} */ name) => {
+                            if (totalEnabled && String(name).toLowerCase() === 'pointer-events' && bodyPeLocked) {
+                                const prev = virtualBodyPe;
+                                virtualBodyPe = '';
+                                bodyPeLocked = false;
+                                syncPeShield();
+                                return prev;
+                            }
+                            return target.removeProperty(name);
+                        };
+                    }
+                    const value = Reflect.get(target, prop, target);
+                    return typeof value === 'function' ? value.bind(target) : value;
+                },
+                set(target, prop, value) {
+                    if (prop === 'pointerEvents' && handleBodyPeWrite(value)) return true;
+                    return Reflect.set(target, prop, value, target);
+                }
+            });
+            Object.defineProperty(document.body, 'style', {
+                configurable: true,
+                enumerable: styleDesc.enumerable,
+                get() { return proxied; }
+            });
+
+            // 统一接管属性读写，既保留 L1 同值守卫，又同步 body[data-scroll-locked] 与普通 DIV[hidden] 虚拟化，
+            // 并屏蔽无用阅读锚点属性；空闲态按局部标志 O(1) 快速短路，避免常规读写触碰 document.body 或查表。
+            stripExistingThreadReadingAttrs();
+            Element.prototype.setAttribute = unifiedSetAttribute;
+            /** @this {Element} @param {string} name */
+            Element.prototype.removeAttribute = function (name) {
+                if (virtualHiddenSet.size > 0 && name === 'hidden' && virtualHiddenMap.has(/** @type {HTMLElement} */ (this))) {
+                    releaseVirtualHidden(/** @type {HTMLElement} */ (this), false);
+                    return;
+                }
+                if (virtualBodyScrollLock !== null && name === 'data-scroll-locked' && totalEnabled && this === document.body) {
+                    setVirtualBodyScrollLock(null);
+                    return;
+                }
+                if (totalEnabled && isThreadReadingAttr(name)) return;
+                return NativeRemoveAttribute.call(this, name);
+            };
+            /** @this {Element} @param {string} name */
+            Element.prototype.getAttribute = function (name) {
+                if (virtualHiddenSet.size > 0 && name === 'hidden' && virtualHiddenMap.has(/** @type {HTMLElement} */ (this))) {
+                    return '';
+                }
+                if (virtualBodyScrollLock !== null && name === 'data-scroll-locked' && this === document.body) {
+                    return virtualBodyScrollLock;
+                }
+                return NativeGetAttribute.call(this, name);
+            };
+            /** @this {Element} @param {string} name */
+            Element.prototype.hasAttribute = function (name) {
+                if (virtualHiddenSet.size > 0 && name === 'hidden' && virtualHiddenMap.has(/** @type {HTMLElement} */ (this))) {
+                    return true;
+                }
+                if (virtualBodyScrollLock !== null && name === 'data-scroll-locked' && this === document.body) {
+                    return true;
+                }
+                return NativeHasAttribute.call(this, name);
+            };
+            // 同步 HTMLElement.prototype.hidden 属性读写，保证页面通过 el.hidden 读取或切换时状态一致。
+            const hiddenDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'hidden');
+            if (hiddenDesc?.get && hiddenDesc?.set && hiddenDesc.configurable) {
+                const nativeHiddenGet = hiddenDesc.get;
+                const nativeHiddenSet = hiddenDesc.set;
+                Object.defineProperty(HTMLElement.prototype, 'hidden', {
+                    configurable: true,
+                    enumerable: hiddenDesc.enumerable,
+                    get() {
+                        if (virtualHiddenSet.size > 0 && virtualHiddenMap.has(this)) return true;
+                        return nativeHiddenGet.call(this);
+                    },
+                    set(val) {
+                        if (val === true) {
+                            if (virtualHiddenSet.size > 0 && virtualHiddenMap.has(this)) return;
+                            if (canVirtualizeHidden(this, '')) {
+                                applyVirtualHidden(this);
+                                return;
+                            }
+                        } else if (!val && virtualHiddenSet.size > 0 && virtualHiddenMap.has(this)) {
+                            releaseVirtualHidden(this, false);
+                            return;
+                        }
+                        nativeHiddenSet.call(this, val);
+                    }
+                });
+            }
+        };
+
         installPortalIsolation();
+        if (document.body) installBodyModalLockIsolation();
+        else document.addEventListener('DOMContentLoaded', installBodyModalLockIsolation, {once: true});
+
+        // 重型 DIL 交互滑块高频 pointermove 合并（2026-12 实测根因）：
+        // 含数千节点的交互回答（如 6b1d13fc 7.3k 节点）每次滑块更新都会触发 ~1s 主线程重算，
+        // 连续高速拖拽会积压大量陈旧中间帧（松手后继续卡顿数秒甚至丢末帧）。
+        // 仅在真实 chatgpt.com 的重型 DIL（后代节点 >= 800）滑块按下期间按需挂载临时捕获监听：
+        // 慢速微调（>= 33ms）直接原样放行，高频移动合并到 33ms + rAF 仅派发最新坐标，
+        // 松手/取消/失焦前同步 flush 最后一帧坐标并立即卸载监听（空闲态零常驻 pointermove 监听）。
+        /** @type {() => void} */
+        let resetDilSliderCoalescing = () => {};
+        const installDilSliderCoalescing = () => {
+            if (!isRealChatGptHost) return;
+            const heavyDilThreshold = 800;
+            const minIntervalMs = 33;
+            /** @type {WeakMap<Element, {heavy: boolean, at: number}>} */
+            const dilWeightCache = new WeakMap();
+            /**
+             * @typedef {{
+             *   pointerId: number,
+             *   lastTarget: EventTarget | null,
+             *   lastInit: PointerEventInit | null,
+             *   rafId: number,
+             *   timerId: number,
+             *   lastDoneAt: number
+             * }} DilSliderDragState
+             */
+            /** @type {DilSliderDragState | null} */
+            let activeDrag = null;
+            let dragListenersAttached = false;
+
+            /** @param {Element} dil */
+            const isHeavyDil = (dil) => {
+                const now = performance.now();
+                const cached = dilWeightCache.get(dil);
+                if (cached && now - cached.at < 5000) return cached.heavy;
+                const heavy = dil.querySelectorAll('*').length >= heavyDilThreshold;
+                dilWeightCache.set(dil, {heavy, at: now});
+                return heavy;
+            };
+
+            /** @param {EventTarget | null} target */
+            const isHeavyDilSliderTarget = (target) => {
+                if (!(target instanceof Element)) return false;
+                const dil = target.closest('[data-dil-source-message-id]');
+                if (!dil) return false;
+                const slider = target.closest('[role="slider"]');
+                let isSlider = Boolean(slider && dil.contains(slider));
+                if (!isSlider) {
+                    // Radix Slider 的 Range / Track / Root 均带 data-orientation，需沿祖先向上检查最多 3 层，
+                    // 既覆盖点击轨道（Track/Range）直接拖拽，又避免误匹配外层 Tabs/布局面板的 data-orientation。
+                    let orient = target.closest('[data-orientation]');
+                    for (let depth = 0; orient && depth < 3 && dil.contains(orient); depth += 1) {
+                        if (!orient.querySelector('p, table, pre, article, button') && orient.querySelector('[role="slider"]')) {
+                            isSlider = true;
+                            break;
+                        }
+                        orient = orient.parentElement ? orient.parentElement.closest('[data-orientation]') : null;
+                    }
+                }
+                return isSlider && isHeavyDil(dil);
+            };
+
+            /** @param {PointerEvent} ev @returns {PointerEventInit} */
+            const copyPointerInit = (ev) => ({
+                bubbles: ev.bubbles,
+                cancelable: ev.cancelable,
+                composed: ev.composed,
+                clientX: ev.clientX,
+                clientY: ev.clientY,
+                screenX: ev.screenX,
+                screenY: ev.screenY,
+                button: ev.button,
+                buttons: ev.buttons,
+                ctrlKey: ev.ctrlKey,
+                shiftKey: ev.shiftKey,
+                altKey: ev.altKey,
+                metaKey: ev.metaKey,
+                pointerId: ev.pointerId,
+                width: ev.width,
+                height: ev.height,
+                pressure: ev.pressure,
+                tangentialPressure: ev.tangentialPressure,
+                tiltX: ev.tiltX,
+                tiltY: ev.tiltY,
+                twist: ev.twist,
+                pointerType: ev.pointerType,
+                isPrimary: ev.isPrimary
+            });
+
+            /** @param {DilSliderDragState} state */
+            const cancelPending = (state) => {
+                if (state.rafId) {
+                    window.cancelAnimationFrame(state.rafId);
+                    state.rafId = 0;
+                }
+                if (state.timerId) {
+                    window.clearTimeout(state.timerId);
+                    state.timerId = 0;
+                }
+            };
+
+            /** @param {DilSliderDragState} state */
+            const flushPending = (state) => {
+                cancelPending(state);
+                if (!state.lastInit) return;
+                const init = state.lastInit;
+                const target = state.lastTarget;
+                state.lastInit = null;
+                state.lastTarget = null;
+                if (target instanceof Node && target.isConnected) {
+                    try {
+                        target.dispatchEvent(new PointerEvent('pointermove', init));
+                    } catch { /* 目标失效时静默忽略，不中断页面交互。 */ }
+                }
+                state.lastDoneAt = performance.now();
+            };
+
+            /** @param {DilSliderDragState} state */
+            const scheduleFlush = (state) => {
+                if (state.rafId || state.timerId) return;
+                const wait = Math.max(0, minIntervalMs - (performance.now() - state.lastDoneAt));
+                state.timerId = window.setTimeout(() => {
+                    state.timerId = 0;
+                    if (activeDrag !== state) return;
+                    state.rafId = window.requestAnimationFrame(() => {
+                        state.rafId = 0;
+                        if (activeDrag === state) flushPending(state);
+                    });
+                }, wait);
+            };
+
+            /** @param {PointerEvent} ev */
+            const onDragMove = (ev) => {
+                if (!totalEnabled || !ev.isTrusted || !activeDrag || ev.pointerId !== activeDrag.pointerId) return;
+                if (ev.pointerType === 'mouse' && ev.buttons === 0) {
+                    finishActiveDrag(true);
+                    return;
+                }
+                const now = performance.now();
+                if (!activeDrag.rafId && !activeDrag.timerId && !activeDrag.lastInit && (now - activeDrag.lastDoneAt) >= minIntervalMs) {
+                    activeDrag.lastDoneAt = now;
+                    return;
+                }
+                ev.stopImmediatePropagation();
+                activeDrag.lastTarget = ev.target;
+                activeDrag.lastInit = copyPointerInit(ev);
+                scheduleFlush(activeDrag);
+            };
+
+            /** @param {PointerEvent} ev */
+            const onDragEnd = (ev) => {
+                if (!ev.isTrusted || !activeDrag || ev.pointerId !== activeDrag.pointerId) return;
+                finishActiveDrag(true);
+            };
+
+            /** @param {PointerEvent} ev */
+            const onLostCapture = (ev) => {
+                if (!activeDrag || ev.pointerId !== activeDrag.pointerId) return;
+                finishActiveDrag(true);
+            };
+
+            const onWindowBlur = () => {
+                finishActiveDrag(true);
+            };
+
+            const detachDragListeners = () => {
+                if (!dragListenersAttached) return;
+                window.removeEventListener('pointermove', onDragMove, true);
+                window.removeEventListener('pointerup', onDragEnd, true);
+                window.removeEventListener('pointercancel', onDragEnd, true);
+                window.removeEventListener('lostpointercapture', onLostCapture, true);
+                window.removeEventListener('blur', onWindowBlur);
+                dragListenersAttached = false;
+            };
+
+            const attachDragListeners = () => {
+                if (dragListenersAttached) return;
+                window.addEventListener('pointermove', onDragMove, true);
+                window.addEventListener('pointerup', onDragEnd, true);
+                window.addEventListener('pointercancel', onDragEnd, true);
+                window.addEventListener('lostpointercapture', onLostCapture, true);
+                window.addEventListener('blur', onWindowBlur);
+                dragListenersAttached = true;
+            };
+
+            /** @param {boolean} flush */
+            const finishActiveDrag = (flush) => {
+                const state = activeDrag;
+                activeDrag = null;
+                detachDragListeners();
+                if (!state) return;
+                if (flush) flushPending(state);
+                else cancelPending(state);
+            };
+
+            resetDilSliderCoalescing = () => finishActiveDrag(false);
+
+            window.addEventListener('pointerdown', (ev) => {
+                if (!totalEnabled || !ev.isTrusted) return;
+                if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+                if (!isHeavyDilSliderTarget(ev.target)) {
+                    if (activeDrag) finishActiveDrag(false);
+                    return;
+                }
+                if (activeDrag) finishActiveDrag(false);
+                activeDrag = {
+                    pointerId: ev.pointerId,
+                    lastTarget: null,
+                    lastInit: null,
+                    rafId: 0,
+                    timerId: 0,
+                    lastDoneAt: performance.now()
+                };
+                attachDragListeners();
+            }, {capture: true, passive: true});
+        };
+        installDilSliderCoalescing();
 
         // L0：外部存储快照稳定。
         // 实测根因（2026-12，含交互组件的长会话）：输入框每次按键都会重新发布一组「函数集合」快照
@@ -1000,10 +1694,21 @@
         const nativeVirtualizedSelector = '[data-virtualized-turn-content], [data-virtualized-turn]';
         let virtualizedAdapted = false;
 
-        // 2026-11 起新版 ChatGPT 使用原生虚拟化列表，离屏回合已被网页卸载。
-        // 实测（2026-12，6acc48b2 / 6b1d13fc）：L1 观察器抑制（100ms 延迟合并 body/main 观察器）和
-        // L2 常驻 body 观察器 + renderStyle 在虚拟化页面已无收益，反而加重菜单开合与滚动延迟。
-        // 检测到原生虚拟化容器后自动在运行期旁路 L1 并停用 L2；不改动持久化开关，旧版非虚拟化页面保持不变。
+        const syncVirtualizedCvStyle = () => {
+            const shouldMount = isRealChatGptHost && totalEnabled && virtualizedAdapted
+                && CSS.supports('content-visibility', 'auto')
+                && CSS.supports('contain-intrinsic-block-size', 'auto 600px');
+            if (shouldMount) {
+                if (!virtualizedCvStyle.isConnected && document.head) document.head.append(virtualizedCvStyle);
+            } else if (virtualizedCvStyle.isConnected) {
+                virtualizedCvStyle.remove();
+            }
+        };
+
+        // 2026-11 起新版 ChatGPT 使用原生虚拟化列表，离屏回合由网页卸载，但视口外仍会保留 2–4 个巨大回合。
+        // 实测（2026-12，6acc48b2 / 6b1d13fc）：L1 观察器延迟合并与 L2 动态加减 class 观察器在虚拟化页均无收益，
+        // 改由 1 条零 JS 状态机的静态 CSS 给 [data-virtualized-turn] 施加 content-visibility:auto（利用页面原生已设高度），
+        // 既避免 0.6.15 动态增删 class 的滚动抖动，又阻断离屏 9k–15k 节点在点击与输入时全树重算。
         const adaptLayersToVirtualized = () => {
             if (virtualizedAdapted || !hasVirtualizedTurns()) return;
             virtualizedAdapted = true;
@@ -1018,6 +1723,10 @@
             }
             if (damperInstalled || attributeGuardInstalled || observerStates.size) {
                 setDamper(false, false);
+            }
+            if (isRealChatGptHost) {
+                stripExistingThreadReadingAttrs();
+                syncVirtualizedCvStyle();
             }
         };
 
@@ -1128,13 +1837,22 @@
             totalEnabled = on;
             if (!on) {
                 if (focusEnabled) setFocusEnabled(false);
+                // 停用总开关时一并释放模态护盾、虚拟 hidden、按需滚动锁与滑块拖拽合并监听，避免残留遮罩或捕获监听。
+                bodyPeLocked = false;
+                virtualBodyPe = '';
+                restoreAllVirtualHidden();
+                setVirtualBodyScrollLock(null);
+                syncModalPeShield();
+                resetDilSliderCoalescing();
                 setContentVisibility(layers.contentVisibility, false);
                 setDamper(layers.damper, false);
                 setDisplayEnabled(layers.display, false);
+                syncVirtualizedCvStyle();
             } else {
                 setDamper(layers.damper, false);
                 setContentVisibility(layers.contentVisibility, false);
                 setDisplayEnabled(layers.display, false);
+                syncVirtualizedCvStyle();
             }
             updateUi();
         };
@@ -1162,6 +1880,12 @@
         focusStyle.id = 'cgpt-long-chat-lite-focus-style';
         focusStyle.textContent = 'main [data-chatgpt-search-unit-key$=":assistant"],'
             + ' main [data-message-author-role="assistant"] { display:none !important; }';
+        // 原生虚拟化回合静态隔离样式（仅真实 chatgpt.com 挂载）：零 JS、零 :has()、打印时自动还原 visible。
+        const virtualizedCvStyle = document.createElement('style');
+        virtualizedCvStyle.id = 'cgpt-lcl-virtualized-cv-style';
+        virtualizedCvStyle.textContent = '[data-virtualized-turn] { content-visibility:auto !important;'
+            + ' contain-intrinsic-block-size:auto 1500px !important; }\n'
+            + '@media print { [data-virtualized-turn] { content-visibility:visible !important; } }';
 
         // 轻量显示：旧回答泊车 + 最新回答静态孪生 + 块级延迟渲染。
         // 只在真实 ChatGPT 页面启用；本地普通夹具不会触发，显示层专项夹具会显式开启。
@@ -1209,12 +1933,21 @@
         /** @type {HTMLElement | null} */
         let focusHiddenTwin = null;
         let focusRestoreTimer = 0;
-        // 输入期间让路：按键/合成输入后 300 ms 内跳过周期刷新，避免和用户输入抢主线程。
+        // 输入与点击期间让路：按键/合成输入后 300ms、真实页点击后 800ms 内跳过后台刷新与健康检查，避免抢主线程或触发同步回流。
         let inputBusyUntil = 0;
         for (const type of ['keydown', 'input', 'compositionstart', 'compositionupdate']) {
             document.addEventListener(type, () => {
-                inputBusyUntil = performance.now() + 300;
+                const until = performance.now() + 300;
+                if (until > inputBusyUntil) inputBusyUntil = until;
             }, {capture: true, passive: true});
+        }
+        if (isRealChatGptHost) {
+            for (const type of ['pointerdown', 'click']) {
+                document.addEventListener(type, () => {
+                    const until = performance.now() + 800;
+                    if (until > inputBusyUntil) inputBusyUntil = until;
+                }, {capture: true, passive: true});
+            }
         }
         const displayCounters = {
             shield: 0, unshield: 0, park: 0, unpark: 0, refresh: 0, reattach: 0,
@@ -2318,6 +3051,17 @@
             }
         };
 
+        /** @param {MutationRecord[]} records */
+        const onDisplayMutations = (records) => {
+            // 真实 ChatGPT 页面上忽略输入区与菜单弹层内部的变更，避免点「+」/思考强度时触发 atScrollBottom() 同步回流。
+            if (isRealChatGptHost && records.length > 0 && records.every((record) =>
+                record.target instanceof Element
+                && Boolean(record.target.closest('form, [data-thread-scroll-footer], [role="menu"], [role="dialog"]')))) {
+                return;
+            }
+            scheduleDisplay(350);
+        };
+
         /** @param {boolean} on @param {boolean} persist */
         const setDisplayEnabled = (on, persist = true) => {
             if (persist) {
@@ -2355,7 +3099,7 @@
             ensureDisplayScrollRoot();
             if (!displayObserver) {
                 const main = document.querySelector('main') ?? document.body;
-                displayObserver = new NativeMutationObserver(() => scheduleDisplay(350));
+                displayObserver = new NativeMutationObserver(onDisplayMutations);
                 displayObserver.observe(main, {childList: true, subtree: true});
                 displayObservedMain = main;
             }
@@ -2463,6 +3207,7 @@
         // 页面从后台恢复、主区域被 React 替换或显示副本被移除时，低频校正显示层状态。
         const reconcileDisplayHealth = () => {
             if (testDisplayDisabled || !totalEnabled || !layers.display || !isChatGptHost()) return;
+            if (isRealChatGptHost && performance.now() < inputBusyUntil) return;
             const assistants = getAssistantTurns();
             if (!assistants.length) {
                 displayHealthMisses = 0;
@@ -2478,7 +3223,7 @@
                 && displayObservedMain?.isConnected);
             if (displayEnabled && !observedHealthy) {
                 displayObserver?.disconnect();
-                displayObserver = new NativeMutationObserver(() => scheduleDisplay(350));
+                displayObserver = new NativeMutationObserver(onDisplayMutations);
                 displayObserver.observe(observedRoot, {childList: true, subtree: true});
                 displayObservedMain = observedRoot;
                 displayScrollRoot = null;

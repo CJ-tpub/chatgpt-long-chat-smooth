@@ -2,6 +2,28 @@
 
 每个版本先写用户能感知的效果，再写实现细节。安装用户也可以直接在 [Greasy Fork 版本历史](https://greasyfork.org/zh-CN/scripts/601032/versions) 查看每版更新说明。
 
+## 0.6.19 — 全面根治菜单/三个点/某轮中间滚动卡顿，按需挂卸滚轮锁并优化重型交互滑块拖拽
+
+**效果**：
+- **某轮中间来回滚动与点「三个点」大幅提速且长程稳定**：屏蔽 ChatGPT 新版无用 1px 不可见阅读锚点触发的 `305–422 ms` 全树重算，并用 1 条零 JS 状态机静态 CSS 隔离离屏虚拟化大回合；超长会话中某轮中间滚轮卡顿从 `1,491 ms`（最大单帧 `556 ms`）降至 **`0 ms`**（最大单帧 `14–21 ms`），回答底部「三个点」开合提速 **2×–2.5×**；
+- **输入框左侧「`+`」按钮与模态弹窗极速响应**：消除 `:has(...:not([hidden] *))` 3,560 元素扫描与 8 张内嵌 SVG 样式表反复增删震荡，`+` 面板开合样式重算下降 **80%–93%**，连续快速开关可达 **8.4–11.7 次/秒**；「添加新项目」等模态弹窗开合提速 **3×–4.5×**；
+- **零常驻非 passive 滚轮锁与重型滑块拖拽提速**：无弹窗时彻底卸载非 passive 滚轮/触摸捕获监听；在数千节点的重型交互式回答（DIL）内高速连续拖拽滑块时，主线程阻塞减少近一半，慢拖微调与松手终值 100% 精确。
+
+受管 Edge 实测：
+- **长程复合路径实测（`v0.6.18` vs `0.6.19` 连续多轮循环：跨轮滚 → 某轮中间滚 → 点三个点 → 切点 `+`/思考强度 → 拼音输入）**：
+  - 16.9k 节点重型会话（连续 3 轮零退化）：某轮中间滚动卡顿 `1,491 ms →` **`0 ms`**（`Recalc 1,115 → 31–45 ms`）；三个点开/关 `298.5/223.5 ms →` **`119/100.5 ms`**；`+` 开/关 `162/154.5 ms →` **`105.5/71 ms`**（**`8.4–10.5 次/秒`**）；思考强度 `141.5/183.5 ms →` **`122/177 ms`**；
+  - 8.9k 节点交互回答会话（含 7.4k DIL 回答，多轮零退化）：某轮中间滚动卡顿 `2,102 →` **`528 ms`**；三个点开/关 `310.5/220.5 ms →` **`131.5/110 ms`**；`+` 开/关 `247/184 ms →` **`89.5/49.5 ms`**（**`11.5–11.7 次/秒`**）；中间位置中文拼音输入 `Task 804 →` **`511 ms`**（-36.4%）。
+- **模态弹窗**：16.8k 节点会话打开 `632–778 ms → 38–228 ms`、关闭 `690–767 ms → 160–170 ms`；8.7k 节点会话 `449–555 / 410–478 ms → 161–208 / 128–155 ms`。
+- **重型 DIL 滑块拖拽（7.3k 节点）**：83Hz 真实拖拽 3 个滑块 `wall 15,973 → 9,169 ms`（-42.6%）、`TaskDuration 15,900 → 9,073 ms`（-42.9%）、`Script -45.0%`、`RecalcStyle -40.7%`，Thumb 与轨道（Track/Range）双路径均生效，终值 100% 精确。
+
+**技术细节**：
+
+- `installPortalIsolation()` 补钩 `Element.prototype.insertAdjacentElement('beforeend', el)` 重定向 Radix 尾部焦点守卫进入 `#cgpt-lcl-portal-host`；在弹层子树挂载前去重提升无 React fiber 键的 `svg[data-icon-p3] > style` 至 `<head>` 常驻 `#cgpt-lcl-hoisted-svg-styles`，消除 `+` 菜单开合时 `document.styleSheets` 反复增删 8 张表的样式表集合重建开销。
+- 新增 `installBodyModalLockIsolation()`（仅真实 `chatgpt.com`）：以实例级 `Proxy` 虚拟化 `document.body.style.pointerEvents = 'none'` 与恢复，统一接管 `Element.prototype.{setAttribute,removeAttribute,getAttribute,hasAttribute}` 与 `HTMLElement.prototype.hidden`（空闲态 O(1) 局部短路），同时虚拟化 `document.body[data-scroll-locked]` 与安全白名单内的已连接 `DIV[hidden=""]`，屏蔽无用阅读锚点属性（`data-thread-reading-passage` / `data-thread-reading` / `data-thread-native-reading-passage`），并在虚拟化页持续保留 `data-dil-message-id` 同值跳过守卫；`#cgpt-lcl-pe-shield` 的 `zIndex` 对齐移至 `requestAnimationFrame`；`window` 上非 passive `wheel` / `touchmove` 捕获监听严格按 `virtualBodyScrollLock` 按需挂卸。
+- 虚拟化回合静态隔离与交互让路（仅真实 `chatgpt.com`）：检测到原生虚拟化容器后挂载零 JS 状态机的静态样式 `#cgpt-lcl-virtualized-cv-style`（`[data-virtualized-turn] { content-visibility:auto; contain-intrinsic-block-size:auto 1500px; }`，打印自动恢复 `visible`）；过滤 `displayObserver` 中来自输入区与弹层的无关突变，并在点击后 800 ms 内让后台刷新与健康检查让路。
+- 新增 `installDilSliderCoalescing()`（仅真实 `chatgpt.com`）：仅对后代节点 ≥ 800（带 5 秒 `WeakMap` 缓存）的重型 DIL 滑块（覆盖 Thumb 与沿 `data-orientation` 最多 3 层的 Track/Range 轨道）在 `pointerdown` 时按需挂载临时捕获监听，采用 `hybrid 33 ms + rAF` 合并高频 `pointermove`（慢拖零延迟、松手/失焦前同步 flush 末帧坐标并立即卸载监听），不触碰 DIL RPC 协议。
+- 回归：静态检查全过；离线 16 项全绿（快照 167/167、主夹具 67/67、虚拟化 17/17、写作块 12/12、反馈 15/15、点击护栏 9/9、专注模式 PASS、滑块 16/16、IME 5/5、显示层专项全过）；真实页 ABBA、功能清单与多轮长程复合压测全部通过。
+
 ## 0.6.18 — 修复反复点击菜单关闭卡顿并减少虚拟化页面额外开销
 
 **效果**：反复点击左侧加号、账号头像、模型/思考强度菜单时，弹出和关闭明显更跟手；原生虚拟化长会话下的滚动与中文拼音输入叠加开销进一步下降。

@@ -28,6 +28,8 @@ ChatGPT 网页版在 2026 年 11 月改为虚拟化渲染：只挂载视口附�
 
 ## 最近更新
 
+**0.6.19** 全面消除输入框「`+`」菜单、回答底部「三个点」、某轮中间滚动及模态弹窗引发的全树样式重算，按需挂卸滚轮锁并优化重型交互回答（DIL）滑块连续拖拽：屏蔽 ChatGPT 无用 1px 不可见阅读锚点属性（`data-thread-reading*`），并以零 JS 状态机的静态 CSS 隔离离屏虚拟化大回合，同时让后台刷新在点击期间让路（实测 `6acc48b2` 某轮中间滚轮卡顿 `1,491 → 0 ms`，回答底部「三个点」提速 `2×–2.5×`）；在安全白名单下虚拟化普通 `DIV[hidden=""]` 并将弹层内嵌多色图标 `svg[data-icon-p3] > style` 去重提升至 `<head>`（`+` 菜单样式重算下降 `80%–93%`，连续开关达 `8.4–11.7 次/秒`）；重定向 Radix 尾部焦点守卫并虚拟化 `body` 模态锁（空闲态零常驻非 passive 滚轮/触摸监听，模态弹窗提速 `3×–4.5×`）；对 ≥ 800 节点的重型 DIL 滑块按需合并高频 `pointermove`（83Hz 拖拽主线程耗时下降 `43%–50%`，慢拖与松手终值 100% 精确）。
+
 **0.6.18** 修复反复点击菜单（左侧加号、账号头像、模型/思考强度）关闭卡顿、反应不跟手的问题，并降低虚拟化页面的滚动与输入叠加开销：将 `document.body` 上动态弹层与辅助节点重定向到末尾固定 `display:contents` 容器内增删（实测模型菜单关闭延迟 164–224 ms → 17–21 ms、样式重算 154–212 ms → 8–12 ms），在原生虚拟化页面自动旁路无收益的观察器抑制与 `content-visibility` 观察器，并为 `0.6.17` 的 `markDilSnapshots()` 增加增量缓存。
 
 **0.6.17** 修复部分虚拟化长对话在末尾反复跳动的问题。交互回答在拼音组字期间重复收到空状态时，脚本会复用同一订阅的空值，减少选中文字并点击“询问 ChatGPT”后继续打字的卡顿。
@@ -159,6 +161,8 @@ However, measurements in December 2026 show that **as soon as a conversation con
 The script is on by default and no longer waits for a conversation to reach a certain node count. Once a complete answer appears, it waits for the answer to stabilize before applying. Older answers are parked only in genuinely heavy multi-answer threads, so short chats are left mostly intact.
 
 ### What's new
+
+**0.6.19** Eliminates full-tree style recalculations across the composer `+` menu, turn action ("...") menus, mid-turn scrolling, and Radix modals, switches scroll-lock listeners to on-demand, and coalesces heavy DIL slider drags: blocks ChatGPT's invisible 1px reading-anchor attributes (`data-thread-reading*`), isolates off-screen `[data-virtualized-turn]` blocks via zero-JS static CSS, and pauses background display refreshes during clicks (cutting mid-turn scroll jank from `1,491 ms` to `0 ms` and speeding up turn `"..."` menus by `2×–2.5×`); virtualizes safe `DIV[hidden=""]` toggles and hoists portal `svg[data-icon-p3] > style` sheets (cutting `+` recalc by `80%–93%` to `8.4–11.7 clicks/s`); isolates modal locks and focus guards with zero idle non-passive wheel listeners (`3×–4.5×` faster modals); and coalesces heavy (`>= 800` nodes) DIL slider drags on both thumb and track (`43%–50%` lower `TaskDuration` with exact final values).
 
 **0.6.18** Fixes sluggish menu closing and repeated open/close interactions (plus button, account menu, model/thinking effort) and trims overhead on virtualized threads: isolates dynamic body-level overlays inside a trailing `display:contents` host (cutting model-menu close latency from 164–224 ms to 17–21 ms and style recalc from 154–212 ms to 8–12 ms in managed Edge benchmarks), bypasses redundant observer damping and `content-visibility` observers on natively virtualized pages, and caches scanned DIL hosts.
 
