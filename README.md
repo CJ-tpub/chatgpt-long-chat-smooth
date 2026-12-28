@@ -6,6 +6,9 @@
 
 **这是浏览器端的 ChatGPT 网页优化**：只改善页面交互响应，不加速模型生成，也不修改对话内容；不是 API、桌面客户端或模型服务。
 
+> **[🚀 篡改猴一键安装（GitHub 直链）](https://raw.githubusercontent.com/CJ-tpub/chatgpt-long-chat-smooth/main/chatgpt-long-chat-smooth.user.js)** ｜ [Greasy Fork 安装](https://greasyfork.org/zh-CN/scripts/601032)<br>
+> 需先安装 [Tampermonkey](https://www.tampermonkey.net/)，点击直链会自动弹出安装界面，装完刷新 ChatGPT 页面即生效。
+
 ## 状态：普通长对话已由官方解决，含交互式回答的长会话仍然需要（2026-12 更新）
 
 ChatGPT 网页版在 2026 年 11 月改为虚拟化渲染：只挂载视口附近的回合，离屏内容直接卸载，外层用固定高度占位。同一个长会话实测（不加载本脚本），参与渲染的元素从 1.6 万级降到约 2 千，输入时的样式重算从 500–600 ms 降到 100–180 ms。普通长对话的卡顿，官方已经从渲染层解决了。
@@ -139,6 +142,9 @@ PolyForm Noncommercial 1.0.0，见 LICENSE。允许个人和非商业使用、�
 A default-on, no-panel Tampermonkey userscript for **long conversations on the ChatGPT web app (chatgpt.com)**. It makes typing, deleting, menu clicks and scrolling feel smoother. No setup, no model or context changes.
 
 This is a **browser-side optimization for the ChatGPT web app**: it improves interaction responsiveness only. It does not speed up model generation, change the conversation, or work with the API or a desktop client.
+
+> **[🚀 One-Click Install for Tampermonkey (GitHub Direct)](https://raw.githubusercontent.com/CJ-tpub/chatgpt-long-chat-smooth/main/chatgpt-long-chat-smooth.user.js)** | [Install from Greasy Fork](https://greasyfork.org/zh-CN/scripts/601032)<br>
+> Requires [Tampermonkey](https://www.tampermonkey.net/). Clicking the direct link opens the install prompt automatically; refresh ChatGPT after installing.
 
 *Optimized with DeepSeek V4.1 Flash-1017, released on October 17. The big blue fish is no longer just eating plain rice!*
 
